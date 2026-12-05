@@ -4,6 +4,8 @@
 #   #5 refquota-only datasets must survive the zfs filter
 #   #6 unavailable numeric -> null, not 0 (num/nz)
 #   #4 aggregate cpu accounting == per-core accounting
+#   #7 vLLM V1 worker (VLLM::Worker_TPn, no sockets, no flags) must be
+#      engine-probed via the hint path; stderr must stay quiet (NUL-safe tr)
 set -u
 export LC_ALL=C
 cd "$(dirname "$0")/.."
@@ -47,15 +49,37 @@ kill -0 "$VICTIM" 2>/dev/null || { echo "FATAL: victim died"; exit 1; }
 tr '\0' '\n' < "/proc/$VICTIM/cmdline" | od -An -c | grep -q '\\n' \
   || { echo "FATAL: fixture argv lacks a newline"; exit 1; }
 
+# vLLM V1 worker fixture: argv is exactly "VLLM::Worker_TP0" (exec -a), no
+# sockets and no --port flags — the case that used to slip past looks_like_server
+bash -c 'exec -a VLLM::Worker_TP0 sleep 120' &
+WORKER=$!
+sleep 0.3
+kill -0 "$WORKER" 2>/dev/null || { echo "FATAL: worker died"; exit 1; }
+
 cat > "$TMP/nvidia-smi" <<EOF
 #!/bin/bash
 if [[ "\$1" == --query-gpu* ]]; then
   echo "0, Tesla Stub, GPU-STUB-0, 50 %, 24576 MiB, 12345 MiB, N/A, N/A, 200.5 W, 300 W"
+elif [[ "\$1" == "--query-compute-apps=pid" ]]; then
+  echo "$VICTIM"
+  echo "$WORKER"
 else
   echo "$VICTIM, evil, 1234"
+  echo "$WORKER, VLLM::Worker_TP0, 2000"
 fi
 EOF
 chmod +x "$TMP/nvidia-smi"
+# stub curl: deterministic vLLM V1 endpoint on whatever port the hint path picks
+cat > "$TMP/curl" <<'EOF'
+#!/bin/bash
+url="${@: -1}"
+case "$url" in
+  */metrics) printf 'vllm:num_requests_running{engine="0"} 2\nvllm:kv_cache_usage_perc{engine="0"} 0.42\nvllm:request_time_per_output_token_seconds_sum 55.0\nvllm:request_time_per_output_token_seconds_count 1100.0\n' ;;
+  */health) printf 'ok' ;;
+  */v1/models) printf '{"data":[{"id":"stub/vllm-model"}]}' ;;
+esac
+EOF
+chmod +x "$TMP/curl"
 cat > "$TMP/zfs" <<'EOF'
 #!/bin/bash
 # -p numeric output: unset shows "-"; refquota-only fs must pass, none/none must not
@@ -74,7 +98,7 @@ export PATH="$TMP:$PATH"
 bash -s < probe.sh > "$TMP/frame.json" 2>"$TMP/err" || echo "FAIL e2e-probe-run"
 chk "e2e-stderr-empty" '' "$(cat "$TMP/err")"
 
-python3 - "$TMP/frame.json" <<'PY'
+python3 - "$TMP/frame.json" "$WORKER" <<'PY'
 import json, sys
 fail = 0
 def chk(name, exp, got):
@@ -93,7 +117,7 @@ chk("e2e-gpu-temp-null", None, g["temp_c"])      # N/A must be null, not fake 0
 chk("e2e-gpu-fan-null", None, g["fan_pct"])
 chk("e2e-power-valid", 200, int(g["power_w"]))
 procs = g["processes"]
-chk("e2e-proc-found", 1, len(procs))
+chk("e2e-proc-found", 2, len(procs))
 raw = procs[0]["name"]
 chk("e2e-proc-newline-roundtrip", True, "\n" in raw)  # decoded name holds the real newline = valid escaping end-to-end
 chk("e2e-proc-evil-parts", True, "evil" in raw and "--b" in raw)
@@ -112,10 +136,21 @@ tol = max(200, 16 * len(p["cpu"]["cores"]))
 chk("e2e-cpu-totals-consistent", True, abs(tot - s) <= tol)
 # irq-heavy line: aggregate busy must include irq+softirq+steal
 print(f"info: totals agg={tot} cores={s} diff={tot-s}")
+
+# vLLM V1 worker must surface as a hint-attributed engine on the stub endpoint
+eng = p.get("engines") or []
+chk("e2e-vllm-engine-found", 1, len(eng))
+if eng:
+    e = eng[0]
+    chk("e2e-vllm-kind", "vllm", e["kind"])
+    chk("e2e-vllm-pid", int(sys.argv[2]), e["pid"])
+    chk("e2e-vllm-attr", "hint", e["attr"])
+    chk("e2e-vllm-raw-has-metrics", True, "vllm:num_requests_running" in e["raw"])
 sys.exit(fail)
 PY
 [ $? -eq 0 ] || fail=1
 kill "$VICTIM" 2>/dev/null
+kill "$WORKER" 2>/dev/null
 
 [ $fail -eq 0 ] && echo "ALL PASS"
 exit $fail

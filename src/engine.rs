@@ -334,6 +334,8 @@ fn parse_vllm(raw: &str, info: &mut EngineInfo) {
     {
         info.kv_pct = Some(k * 100.0);
     }
+    // decode: per-request mean TPOT histogram first; V1 builds without it
+    // still have generation tokens / decode-phase seconds (aggregate rate)
     if let (Some(sum), Some(cnt)) = (
         prom_get(&l, "vllm:request_time_per_output_token_seconds_sum"),
         prom_get(&l, "vllm:request_time_per_output_token_seconds_count"),
@@ -342,9 +344,48 @@ fn parse_vllm(raw: &str, info: &mut EngineInfo) {
             info.decode_avg = Some(cnt / sum);
         }
     }
-    // prompt cache hit rate is exposed as a ready-made gauge on recent builds
+    if info.decode_avg.is_none() {
+        if let (Some(g), Some(ds)) = (
+            prom_get(&l, "vllm:generation_tokens_total"),
+            prom_get(&l, "vllm:request_decode_time_seconds_sum"),
+        ) {
+            if g > 0.0 && ds > 0.0 {
+                info.decode_avg = Some(g / ds);
+            }
+        }
+    }
+    // prefill: compute-only rate — cached prompt tokens skipped the GPU, so
+    // subtract them (same convention as Strata's reused tokens). vLLM has no
+    // instantaneous gauge; these lifetime averages are the honest idle numbers.
+    if let Some(ps) = prom_get(&l, "vllm:request_prefill_time_seconds_sum") {
+        if ps > 0.0 {
+            if let Some(pt) = prom_get(&l, "vllm:prompt_tokens_total") {
+                let cached = prom_get(&l, "vllm:prompt_tokens_cached_total").unwrap_or(0.0);
+                if pt > cached {
+                    info.prefill_avg = Some((pt - cached) / ps);
+                }
+            }
+        }
+    }
+    // prompt cache hit: ready-made gauge on some builds, counters on V1
     if let Some(h) = prom_get(&l, "vllm:gpu_prefix_cache_hit_rate") {
         info.hit_pct = Some(h * 100.0);
+    } else if let (Some(h), Some(q)) = (
+        prom_get(&l, "vllm:prefix_cache_hits_total"),
+        prom_get(&l, "vllm:prefix_cache_queries_total"),
+    ) {
+        if q > 0.0 {
+            info.hit_pct = Some(100.0 * h / q);
+        }
+    }
+    // speculative decoding acceptance (present when --speculative-config is on)
+    if let (Some(acc), Some(dra)) = (
+        prom_get(&l, "vllm:spec_decode_num_accepted_tokens_total"),
+        prom_get(&l, "vllm:spec_decode_num_draft_tokens_total"),
+    ) {
+        if dra > 0.0 {
+            info.draft_accept_pct = Some(100.0 * acc / dra);
+        }
     }
 }
 
@@ -437,6 +478,50 @@ mod tests {
         assert_eq!(i.queued, Some(1.0));
         assert_eq!(i.kv_pct, Some(42.0));
         assert_eq!(i.decode_avg, Some(20.0));
+    }
+
+    #[test]
+    fn vllm_v1_prefill_hit_draft_from_counters() {
+        // shaped like a live V1 payload: label series, no hit-rate gauge,
+        // cached prompt tokens must be subtracted from the prefill rate
+        let raw = "vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 0\n\
+                   vllm:kv_cache_usage_perc{engine=\"0\"} 0.1\n\
+                   vllm:prompt_tokens_total{engine=\"0\"} 1000000\n\
+                   vllm:prompt_tokens_cached_total{engine=\"0\"} 800000\n\
+                   vllm:request_prefill_time_seconds_sum{engine=\"0\"} 100.0\n\
+                   vllm:request_prefill_time_seconds_count{engine=\"0\"} 50\n\
+                   vllm:prefix_cache_hits_total{engine=\"0\"} 800000\n\
+                   vllm:prefix_cache_queries_total{engine=\"0\"} 1000000\n\
+                   vllm:spec_decode_num_draft_tokens_total{engine=\"0\"} 4000\n\
+                   vllm:spec_decode_num_accepted_tokens_total{engine=\"0\"} 1000\n\
+                   vllm:request_time_per_output_token_seconds_sum{engine=\"0\"} 2.0\n\
+                   vllm:request_time_per_output_token_seconds_count{engine=\"0\"} 100\n";
+        let i = parse("vllm", "", "", raw);
+        assert_eq!(i.prefill_avg, Some(2000.0)); // (1e6-8e5)/100s compute-only
+        assert_eq!(i.hit_pct, Some(80.0));
+        assert_eq!(i.draft_accept_pct, Some(25.0));
+        assert_eq!(i.decode_avg, Some(50.0));
+        assert_eq!(i.kv_pct, Some(10.0));
+    }
+
+    #[test]
+    fn vllm_decode_fallback_and_gauge_hit_win() {
+        // no TPOT histogram -> generation tokens / decode-phase seconds;
+        // when the hit gauge exists it wins over the counters
+        let raw = "vllm:generation_tokens_total 9000\n\
+                   vllm:request_decode_time_seconds_sum 60.0\n\
+                   vllm:gpu_prefix_cache_hit_rate 0.5\n\
+                   vllm:prefix_cache_hits_total 1\n\
+                   vllm:prefix_cache_queries_total 4\n";
+        let i = parse("vllm", "", "", raw);
+        assert_eq!(i.decode_avg, Some(150.0));
+        assert_eq!(i.hit_pct, Some(50.0));
+        assert_eq!(i.prefill_avg, None); // no prefill timing -> no guess
+        // fully-cached prompts: no compute happened -> no prefill number
+        let raw2 = "vllm:prompt_tokens_total 100\n\
+                    vllm:prompt_tokens_cached_total 100\n\
+                    vllm:request_prefill_time_seconds_sum 1.0\n";
+        assert_eq!(parse("vllm", "", "", raw2).prefill_avg, None);
     }
 
     #[test]

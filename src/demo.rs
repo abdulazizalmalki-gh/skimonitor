@@ -453,6 +453,12 @@ fn frame_json(h: &DemoSpec, seed: u64, tick: u64, dt: u64) -> String {
                 let running = frac_at(seed + gi * 3 + 91, tick, 0.30, 0.2) * 4.0;
                 let gen = integral(seed + gi * 3 + 92, tick, 0.4, 0.15, 38.0 * dt as f64);
                 let itlsum = (gen as f64) / 22.0; // ~22 tok/s decode
+                let prompt = integral(seed + gi * 3 + 101, tick, 0.5, 0.2, 700.0 * dt as f64);
+                let cached = (prompt as f64 * 0.62) as u64;
+                let pre_rate = 1100.0 + wobble(seed + gi * 3 + 103, tick) * 150.0;
+                let presum = (prompt - cached) as f64 / pre_rate;
+                let drafts = integral(seed + gi * 3 + 102, tick, 0.4, 0.15, 26.0 * dt as f64);
+                let accepted = (drafts as f64 * 0.66) as u64;
                 (
                     "vllm",
                     8000 + gi,
@@ -463,7 +469,12 @@ fn frame_json(h: &DemoSpec, seed: u64, tick: u64, dt: u64) -> String {
                          vllm:generation_tokens_total {gen}\n\
                          vllm:request_time_per_output_token_seconds_sum {itlsum:.3}\n\
                          vllm:request_time_per_output_token_seconds_count {gen}\n\
-                         vllm:gpu_prefix_cache_hit_rate {}\n",
+                         vllm:gpu_prefix_cache_hit_rate {}\n\
+                         vllm:prompt_tokens_total {prompt}\n\
+                         vllm:prompt_tokens_cached_total {cached}\n\
+                         vllm:request_prefill_time_seconds_sum {presum:.3}\n\
+                         vllm:spec_decode_num_draft_tokens_total {drafts}\n\
+                         vllm:spec_decode_num_accepted_tokens_total {accepted}\n",
                         (frac_at(seed + gi * 5 + 93, tick, 0.1, 0.1) * 3.0).max(0.0),
                         frac_at(seed + gi * 7 + 94, tick, 0.5, 0.2),
                         frac_at(seed + gi * 11 + 95, tick, 0.6, 0.2),

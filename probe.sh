@@ -324,9 +324,9 @@ eng_docker_map() { # one CLI call, cached ~30s (containers change rarely)
 }
 looks_like_server() { # $1 = pid -> 0 when argv/binary names an inference server
   local a
-  a=$(tr ' ' ' ' < "/proc/$1/cmdline" 2>/dev/null | head -c 400)
+  a=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | head -c 400)
   case $a in
-    *llama-server*|*vllm*|*sglang*|*text-generation*|*tgi*|*strata*|*ollama*|\
+    *llama-server*|*vllm*|*VLLM::*|*sglang*|*text-generation*|*tgi*|*strata*|*ollama*|\
     *api_server*|*--serve*|*--port*|*--model*) return 0 ;;
   esac
   return 1
@@ -347,7 +347,7 @@ eng_classify() { # $1 = payload -> engine id ('' = not an engine). ORDER
 eng_trim_prom() { # stdin = metrics text, $1 = kind -> only families we parse
   case $1 in
     llama-cpp) grep -E '^llamacpp:' | head -80 ;;
-    vllm) grep -E '^vllm:(gpu_cache_usage_perc|kv_cache_usage_perc|num_requests_(running|waiting|total)|prompt_tokens_total|generation_tokens_total|request_success_total|time_to_first_token_seconds_(sum|count)|request_time_per_output_token_seconds_(sum|count)|inter_token_latency_seconds_(sum|count)|gpu_prefix_cache_hit_rate)' | head -80 ;;
+    vllm) grep -E '^vllm:(gpu_cache_usage_perc|kv_cache_usage_perc|num_requests_(running|waiting|total)|prompt_tokens_total|prompt_tokens_cached_total|generation_tokens_total|request_success_total|time_to_first_token_seconds_(sum|count)|request_time_per_output_token_seconds_(sum|count)|request_prefill_time_seconds_(sum|count)|request_decode_time_seconds_(sum|count)|inter_token_latency_seconds_(sum|count)|gpu_prefix_cache_hit_rate|prefix_cache_(hits|queries)_total|spec_decode_num_(accepted|draft)_tokens_total)' | head -80 ;;
     sglang) grep -E '^sglang:(num_running_reqs|num_queue_reqs|num_requests_total|token_usage|gen_throughput|prompt_tokens_total|generation_tokens_total|time_to_first_token_seconds_(sum|count)|cache_hit_rate)' | head -80 ;;
     tgi) grep -E '^tgi_' | head -80 ;;
     *) head -60 ;;
@@ -393,7 +393,10 @@ eng_probe_all() { # one cycle over every GPU compute pid -> engines JSON array
   for pid in $pids; do
     ports=$(proc_ports "$pid")
     hint=0
-    if [ "$ports" = X ]; then
+    # X = attribution impossible (root-owned fd dir); empty = readable but the
+    # pid owns no LISTEN socket. vLLM V1 workers are exactly that: the API
+    # frontend holds the port, the GPU workers hold none — both need hints.
+    if [ "$ports" = X ] || [ -z "$ports" ]; then
       ports=''
       if looks_like_server "$pid"; then
         hint=1
