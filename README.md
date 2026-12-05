@@ -23,6 +23,7 @@ Most fleet monitors want you to install a collector on every box, run a server, 
 - **Six hosts on one screen** — the first three sit side by side; add a fourth and the highlighted card splits in two, the new host taking the lower half (three columns, two rows max). Every card stays visible and scrollable — nothing is squeezed out.
 - **Nothing silently truncated** — cards scroll (keys or mouse wheel); a GPU process with a 300-character command line is wrapped and shown in full. The title bar tells you exactly which lines you're looking at (`↕7-42/58`).
 - **Self-healing streams** — dead SSH connections are detected, respawned with capped exponential backoff, and a silence watchdog reconnects streams that stop answering. Auth failures as your user automatically retry as `root@host`.
+- **Ten color schemes** — dark, light, pastel and high-contrast families, switchable live with `t`/`T` in either front end (or `--theme NAME` at startup); the choice is remembered across restarts. The default `midnight` is the classic look, unchanged.
 - **`--demo` mode** — three invented hosts replayed through the real code path, for screenshots, testing, and showing your team what the tool does. No SSH, no data, no risk.
 - **The same dashboard in a browser** — `--web` serves it over HTTP instead of drawing a TUI. Not a re-design: the server paints the *identical* ratatui buffer and ships the cells to the page, so the browser shows the terminal screen glyph for glyph (see [Web dashboard](#web-dashboard---web)).
 
@@ -48,6 +49,7 @@ skimonitor web-01 db-01 cache-02 db-02  # fourth splits the highlighted card
 skimonitor local                        # watch this machine
 skimonitor -i 2 user@203.0.113.9        # 2-second frames over WAN
 skimonitor --web web-01 db-01           # same screen, in a browser (:8383)
+skimonitor --theme paper web-01         # start in a light scheme
 ```
 
 Every argument is a target: an `~/.ssh/config` alias, a hostname, an IP, or `user@host`. `local` self-scans without SSH. Up to six hosts: the first three side by side, then the highlighted card splits and the new host stacks under it. Press `x` to drop one, `a` to add another.
@@ -75,7 +77,25 @@ Nothing is stored by skimonitor or sent anywhere except the hosts you target. On
 | `+` / `-` | stream interval, 1..60 s |
 | `r` | restart all streams |
 | `p` | pause (tears down the SSH sessions) / resume |
+| `t` / `T` | next / previous color scheme (saved across restarts) |
 | `?` / `q` | help / quit (`q` and `Ctrl-C` are terminal-only; a `--web` server is stopped by its operator) |
+
+## Color schemes
+
+Ten schemes in four families; `t` cycles forward, `T` back, in the terminal **and** the browser. The status line always shows the active scheme, and `?` lists them all.
+
+| family | schemes |
+|--------|---------|
+| dark | `midnight` (default, the classic look) · `slate` · `forest` |
+| light | `paper` · `sand` · `sky` |
+| pastel | `cotton` · `dusk` |
+| high contrast | `hc-dark` · `hc-light` |
+
+```
+skimonitor --theme hc-dark web-01 db-01   # pin a scheme at startup
+```
+
+The choice persists in `~/.config/skimonitor/theme` (one line, the scheme name) and is shared by both front ends; `--theme` overrides it for that run and saves the new choice. Every scheme recolors the whole screen — bars, embedded trend dots, heat colors, borders, help — and keeps the same layout and contrast rules: trend dots stay readable on both the filled and empty part of every bar. `midnight` keeps the historical ANSI colors, so it follows your terminal palette exactly as before.
 
 ## Web dashboard (`--web`)
 
@@ -95,7 +115,7 @@ Server-Sent Events. The page is a monospace grid that paints them; braille
 sparklines and block glyphs are drawn as cell geometry because no common
 monospace font has them. Keys, clicks and the wheel post back to the same state
 machine the TUI uses, so scrolling, focus, add/drop and pause behave
-identically. There is no build step and no CDN: the page, its CSS/JS and the
+identically — including `t`/`T` scheme switching: the page background follows the active scheme. There is no build step and no CDN: the page, its CSS/JS and the
 font are embedded in the binary, and a tab shows a full frame as soon as it
 connects.
 
@@ -150,6 +170,7 @@ src/view.rs     renders the screen to cells and serializes them
 src/model.rs    probe JSON schema + frame-diff metrics
 src/ui.rs       card rendering, scrolling, layout
 src/widgets.rs  gauges, heat colors, braille sparklines
+src/theme.rs    the ten color schemes + persistence
 src/demo.rs     --demo synthetic hosts (same pipeline as live)
 src/ssh.rs      ssh invocation, stream reader
 web/            the browser page (grid renderer, geometry glyphs, font)
@@ -184,14 +205,15 @@ Hardening that is already in place, so you don't have to add it:
   gets `403`, so another site (or a DNS-rebound name) cannot drive your dashboard;
 - the page ships with a strict Content-Security-Policy (`default-src 'none'`, no inline script,
   nothing off-host), `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`;
-- no state is written to disk, no telemetry, and the only outbound connections are the SSH
-  sessions you asked for.
+- no metrics or state are written to disk (the only local writes are your chosen color scheme
+  in `~/.config/skimonitor/theme` and standard ssh host-key acceptance), no telemetry, and the
+  only outbound connections are the SSH sessions you asked for.
 
 Found something? See [SECURITY.md](SECURITY.md).
 
 ## Privacy
 
-skimonitor reads what a shell session could already read on a host you can SSH to, keeps it in RAM for the lifetime of the process, and never writes metrics anywhere. No telemetry, no updates, no network calls except the SSH connections you asked for (host-key acceptance to `known_hosts` is standard ssh behavior and the only local write). Note: GPU process command lines are shown verbatim — if you put secrets in argv, they'll be visible on the screen, same as `ps`. Release binaries are built with `--remap-path-prefix`, so they contain no build-machine paths.
+skimonitor reads what a shell session could already read on a host you can SSH to, keeps it in RAM for the lifetime of the process, and never writes metrics anywhere. No telemetry, no updates, no network calls except the SSH connections you asked for (host-key acceptance to `known_hosts` is standard ssh behavior; the only other local write is your chosen color scheme in `~/.config/skimonitor/theme`). Note: GPU process command lines are shown verbatim — if you put secrets in argv, they'll be visible on the screen, same as `ps`. Release binaries are built with `--remap-path-prefix`, so they contain no build-machine paths.
 
 ## License
 

@@ -66,6 +66,10 @@ pub struct App {
     pub card_geoms: Vec<CardGeom>,
     /// screens rendered so far (the web front end stamps frames with it)
     pub seq: u64,
+    /// active color scheme (index into theme::THEMES)
+    pub theme_idx: usize,
+    /// write the choice to ~/.config/skimonitor/theme (off in tests)
+    pub persist_theme: bool,
 }
 
 fn ssh_dest(target: &str, use_root: bool) -> String {
@@ -111,6 +115,8 @@ impl App {
             card_max: Vec::new(),
             card_geoms: Vec::new(),
             seq: 0,
+            theme_idx: crate::theme::load(),
+            persist_theme: true,
         };
         for t in targets {
             app.add_target(t);
@@ -131,6 +137,27 @@ impl App {
         }
         app.sel = 0;
         app
+    }
+
+    pub fn theme(&self) -> &'static crate::theme::Theme {
+        &crate::theme::THEMES[self.theme_idx]
+    }
+
+    pub fn set_theme(&mut self, idx: usize) {
+        self.theme_idx = idx % crate::theme::THEMES.len();
+        if self.persist_theme {
+            crate::theme::save(self.theme_idx);
+        }
+    }
+
+    pub fn set_theme_by_name(&mut self, name: &str) -> bool {
+        match crate::theme::by_name(name) {
+            Some(i) => {
+                self.set_theme(i);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn add_target(&mut self, target: &str) {
@@ -604,6 +631,14 @@ pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             let np = !app.paused;
             app.set_paused(np);
         }
+        KeyCode::Char('t') => {
+            let n = crate::theme::next(app.theme_idx);
+            app.set_theme(n);
+        }
+        KeyCode::Char('T') => {
+            let p = crate::theme::prev(app.theme_idx);
+            app.set_theme(p);
+        }
         KeyCode::Char('+') | KeyCode::Char('=') => {
             app.set_interval(app.interval + 1);
         }
@@ -745,5 +780,25 @@ mod tests {
         app.quit = false;
         handle_key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn t_and_T_cycle_the_color_scheme_both_ways() {
+        let mut app = app_with(&["a"]);
+        app.persist_theme = false;
+        let start = app.theme_idx;
+        handle_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+        assert_eq!(app.theme_idx, crate::theme::next(start));
+        handle_key(&mut app, KeyCode::Char('T'), KeyModifiers::NONE);
+        assert_eq!(app.theme_idx, start);
+        // wrap at both ends
+        app.set_theme(crate::theme::THEMES.len() - 1);
+        handle_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+        assert_eq!(app.theme_idx, 0);
+        handle_key(&mut app, KeyCode::Char('T'), KeyModifiers::NONE);
+        assert_eq!(app.theme_idx, crate::theme::THEMES.len() - 1);
+        assert!(app.set_theme_by_name("paper"));
+        assert_eq!(app.theme().name, "paper");
+        assert!(!app.set_theme_by_name("bogus"));
     }
 }

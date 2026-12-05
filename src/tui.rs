@@ -13,12 +13,12 @@ use ratatui::Terminal;
 use std::io::{self, stdout};
 use std::time::{Duration, Instant};
 
-pub fn run(targets: &[String], interval: u64, demo: bool) -> io::Result<()> {
+pub fn run(targets: &[String], interval: u64, demo: bool, theme: Option<&str>) -> io::Result<()> {
     enable_raw_mode()?;
     let mut backend = CrosstermBackend::new(stdout());
     execute!(backend, EnterAlternateScreen)?;
     let mut term = Terminal::new(backend)?;
-    let r = event_loop(&mut term, targets, interval, demo);
+    let r = event_loop(&mut term, targets, interval, demo, theme);
     let _ = disable_raw_mode();
     let _ = execute!(term.backend_mut(), LeaveAlternateScreen);
     let _ = term.show_cursor();
@@ -30,8 +30,12 @@ fn event_loop(
     targets: &[String],
     interval: u64,
     demo: bool,
+    theme: Option<&str>,
 ) -> io::Result<()> {
     let mut app = App::new(targets, interval, demo);
+    if let Some(name) = theme {
+        app.set_theme_by_name(name);
+    }
     if demo {
         crate::demo::run(crate::demo::DEMO_HOSTS, interval.max(1), app.tx.clone());
     }
@@ -101,6 +105,7 @@ fn event_loop(
                     &app.note,
                     &scrolls,
                     false, // terminal front end: quit keys are live
+                    app.theme(),
                 );
             })?;
             let (maxes, geoms) = result;

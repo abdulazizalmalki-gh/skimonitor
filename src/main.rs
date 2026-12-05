@@ -10,6 +10,7 @@ mod engine;
 mod model;
 mod server;
 mod ssh;
+mod theme;
 mod tui;
 mod ui;
 mod view;
@@ -27,6 +28,7 @@ struct Args {
     web: bool,
     port: u16,
     bind: String,
+    theme: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -41,6 +43,7 @@ fn parse_args() -> Args {
     let mut web = false;
     let mut port = 8383u16;
     let mut bind = "0.0.0.0".to_string();
+    let mut theme: Option<String> = None;
     let mut targets: Vec<String> = Vec::new();
     let mut i = 0;
     while i < argv.len() {
@@ -76,6 +79,19 @@ fn parse_args() -> Args {
                 }
                 None => die("--bind needs an address (e.g. 0.0.0.0 or 127.0.0.1)"),
             },
+            "--theme" => match argv.get(i + 1) {
+                Some(v) => {
+                    if theme::by_name(v).is_none() {
+                        die(&format!(
+                            "unknown theme '{v}' (choose: {})",
+                            theme::names().join(", ")
+                        ));
+                    }
+                    theme = Some(v.clone());
+                    i += 1;
+                }
+                None => die("--theme needs a scheme name (see --help)"),
+            },
             "--once" | "-o" => once = true,
             "--demo" => demo = true,
             "-h" | "--help" => {
@@ -88,14 +104,17 @@ fn parse_args() -> Args {
                      \x20 --demo      replay invented hosts through the real UI (no ssh, no data)\n\
                      \x20 --web       serve the dashboard to a browser instead of drawing a TUI\n\
                      \x20 -p PORT     port for --web (default 8383)\n\
-                     \x20 --bind ADDR address for --web (default 0.0.0.0; try 127.0.0.1 behind a proxy)\n\n\
+                     \x20 --bind ADDR address for --web (default 0.0.0.0; try 127.0.0.1 behind a proxy)\n\
+                     \x20 --theme NAME color scheme; saved choice wins over the default\n\
+                     \x20             dark: midnight slate forest · light: paper sand sky\n\
+                     \x20             pastel: cotton dusk · contrast: hc-dark hc-light\n\n\
                      One persistent ssh connection per host streams one JSON frame per\n\
                      second; dead streams reconnect automatically with backoff.\n\
                      Auth uses the system ssh client: local ssh-agent, ~/.ssh/config\n\
                      identities and default keys. BatchMode: never prompts for passwords.\n\
                      Targets need bash + coreutils. Keys: a add · x remove · Tab/←→ switch ·\n\
                      r restart streams · p pause · +/- interval · ↑↓/PgUp/PgDn/wheel scroll\n\
-                     a card that overflows (↕ in its title) · ? help · q quit.\n\n\
+                     a card that overflows (↕ in its title) · t/T color scheme · ? help · q quit.\n\n\
                      --web renders the exact same screen: the server paints the ratatui\n\
                      buffer and ships the cells, so the page and the terminal look identical.\n\
                      It has no login of its own — keep it on a network you trust.\n\n\
@@ -131,6 +150,7 @@ fn parse_args() -> Args {
         web,
         port,
         bind,
+        theme,
     }
 }
 
@@ -151,13 +171,16 @@ fn main() -> io::Result<()> {
         return once(&args);
     }
     if args.web {
-        let app = App::new(&args.targets, args.interval, args.demo);
+        let mut app = App::new(&args.targets, args.interval, args.demo);
+        if let Some(t) = &args.theme {
+            app.set_theme_by_name(t);
+        }
         if args.demo {
             demo::run(demo::DEMO_HOSTS, args.interval.max(1), app.tx.clone());
         }
         return server::run(app, &args.bind, args.port);
     }
-    tui::run(&args.targets, args.interval, args.demo)
+    tui::run(&args.targets, args.interval, args.demo, args.theme.as_deref())
 }
 
 fn once(args: &Args) -> io::Result<()> {

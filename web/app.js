@@ -113,6 +113,11 @@
   function render(frame) {
     if (frame.seq <= seq) return;         // stale (e.g. pulled while resizing)
     seq = frame.seq;
+    // scheme background/foreground; null falls back to the page defaults
+    if (frame.bg) root.style.setProperty('--bg', frame.bg);
+    else root.style.removeProperty('--bg');
+    if (frame.fg) root.style.setProperty('--fg', frame.fg);
+    else root.style.removeProperty('--fg');
     if (frame.cols !== cols || frame.rows !== rows) {
       cols = frame.cols;
       rows = frame.rows;

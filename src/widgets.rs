@@ -1,5 +1,6 @@
 //! Low-cost visual widgets: gauge bars, braille sparklines, block-arc pie charts.
 
+use crate::theme::Theme;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::f64::consts::PI;
@@ -47,12 +48,13 @@ pub fn gauge(
     unit: &str,
     color: Color,
     right: Option<String>,
+    theme: &Theme,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if let Some(l) = label {
         spans.push(Span::styled(
             format!("{l:<6}"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.muted),
         ));
     }
     let w = width.max(3);
@@ -73,18 +75,18 @@ pub fn gauge(
     }
     spans.push(Span::styled(
         "[".to_string(),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(theme.muted),
     ));
     spans.push(Span::styled(fill, Style::default().fg(color)));
     if rest > 0 {
         spans.push(Span::styled(
             "\u{2591}".repeat(rest),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.gauge_track),
         ));
     }
     spans.push(Span::styled(
         "]".to_string(),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(theme.muted),
     ));
     let value_text = right.unwrap_or_else(|| format!("{:.0}{unit}", value));
     spans.push(Span::styled(

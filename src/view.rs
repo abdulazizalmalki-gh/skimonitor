@@ -111,13 +111,14 @@ impl Renderer {
                     &app.note,
                     &scrolls,
                     true, // web front end: no quit keys, help closes with Esc
+                    app.theme(),
                 );
             })
             .expect("draw");
         let (maxes, geoms) = result;
         let buf = self.term.backend().buffer().clone();
         RenderOut {
-            json: serialize(&buf, app.seq, self.cols, self.rows),
+            json: serialize(&buf, app.seq, self.cols, self.rows, app.theme()),
             maxes,
             geoms,
             cols: self.cols,
@@ -130,6 +131,17 @@ impl Renderer {
 /// state kept.
 pub fn render_once(app: &App, cols: u16, rows: u16) -> RenderOut {
     Renderer::new(cols, rows).draw(app, cols, rows)
+}
+
+fn json_opt(v: &Option<String>) -> String {
+    match v {
+        Some(s) => {
+            let mut o = String::new();
+            push_json_str(&mut o, s);
+            o
+        }
+        None => "null".into(),
+    }
 }
 
 fn push_json_str(out: &mut String, s: &str) {
@@ -164,7 +176,7 @@ fn style_index(
     styles.len() - 1
 }
 
-fn serialize(buf: &Buffer, seq: u64, cols: u16, rows: u16) -> String {
+fn serialize(buf: &Buffer, seq: u64, cols: u16, rows: u16, theme: &crate::theme::Theme) -> String {
     let mut styles: Vec<(String, String, bool)> = Vec::new();
     let mut index: HashMap<(String, String, bool), usize> = HashMap::new();
 
@@ -211,8 +223,14 @@ fn serialize(buf: &Buffer, seq: u64, cols: u16, rows: u16) -> String {
     }
 
     let mut out = String::with_capacity(8 * 1024);
+    // page background/foreground follow the scheme; null = keep the page's
+    // own defaults (midnight leaves colors to the terminal/page as before)
+    let bg = rgb_css(theme.bg);
+    let fg = if bg.is_some() { rgb_css(theme.text) } else { None };
     out.push_str(&format!(
-        "{{\"seq\":{seq},\"cols\":{cols},\"rows\":{rows},\"pal\":["
+        "{{\"seq\":{seq},\"cols\":{cols},\"rows\":{rows},\"bg\":{},\"fg\":{},\"pal\":[",
+        json_opt(&bg),
+        json_opt(&fg)
     ));
     for (i, (fg, bg, bold)) in styles.iter().enumerate() {
         if i > 0 {
@@ -288,6 +306,20 @@ mod tests {
         handle_key(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
         let out = render_once(&app, 150, 46);
         assert!(out.json.contains("up to 6 hosts"));
+    }
+
+    #[test]
+    fn pinned_scheme_ships_a_page_background() {
+        let mut app = demo_app();
+        app.persist_theme = false;
+        app.set_theme_by_name("paper");
+        let out = render_once(&app, 150, 46);
+        assert!(out.json.contains("\"bg\":\"#fafaf8\""), "paper bg missing");
+        assert!(out.json.contains("\"fg\":\"#282c34\""));
+        // the default scheme keeps the page's own colors
+        app.set_theme_by_name("midnight");
+        let out = render_once(&app, 150, 46);
+        assert!(out.json.contains("\"bg\":null"));
     }
 
     #[test]

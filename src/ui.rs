@@ -1,14 +1,11 @@
 use crate::model::{fmt_bps, fmt_bytes, fmt_bytes_kb, fmt_bytesps, fmt_uptime, Host, HostState};
-use crate::widgets::{gauge, heat, heat_bright, heat_temp, spark_cells_abs, sparkline};
+use crate::theme::Theme;
+use crate::widgets::{gauge, spark_cells_abs, sparkline};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
-
-pub const C_ACCENT: Color = Color::Cyan;
-pub const C_MUTED: Color = Color::DarkGray;
-pub const C_TEXT: Color = Color::Gray;
 
 pub const MAX_HOSTS: usize = 6;
 /// columns on screen; past MAX_COLS hosts, a column stacks up to MAX_ROWS cards
@@ -77,8 +74,15 @@ pub fn draw(
     note: &Option<String>,
     scrolls: &[usize],
     web: bool,
+    theme: &Theme,
 ) -> (Vec<usize>, Vec<CardGeom>) {
     let area = f.area();
+    // pinned schemes paint their own background; midnight leaves the
+    // terminal/page default untouched
+    if theme.bg != Color::Reset {
+        f.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
+    }
+    let idle_fg = if theme.bg == Color::Reset { Color::Reset } else { theme.text };
     let chunks = Layout::vertical([
         Constraint::Length(1),                                   // header
         Constraint::Min(14),                                     // host cards
@@ -90,15 +94,15 @@ pub fn draw(
     let mut head: Vec<Span> = vec![
         Span::styled(
             " skimonitor ",
-            Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("v{} ", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(C_MUTED),
+            Style::default().fg(theme.muted),
         ),
         Span::styled(
             format!("stream {}s · {} host(s) ", interval_s, hosts.len()),
-            Style::default().fg(C_TEXT),
+            Style::default().fg(theme.text),
         ),
     ];
     for (i, h) in hosts.iter().enumerate().take(MAX_HOSTS) {
@@ -108,18 +112,18 @@ pub fn draw(
             HostState::Error => "▲",
         };
         let dotc = match h.state {
-            HostState::Ok => Color::Green,
-            HostState::Connecting => Color::Yellow,
-            HostState::Error => Color::Red,
+            HostState::Ok => theme.heat_lo,
+            HostState::Connecting => theme.heat_mid,
+            HostState::Error => theme.heat_hi,
         };
         let active = i == sel;
         let st = if active {
             Style::default()
-                .fg(Color::Black)
-                .bg(C_ACCENT)
+                .fg(theme.on_accent)
+                .bg(theme.accent)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Reset)
+            Style::default().fg(idle_fg)
         };
         head.push(Span::styled(" ", st));
         head.push(Span::styled(
@@ -144,7 +148,7 @@ pub fn draw(
         (true, false) => "  [a]add [x]drop [r]restart [p]pause [?]help [q]quit",
         (true, true) => "  [a]add [x]drop [r]restart [p]pause [?]help",
     };
-    head.push(Span::styled(hint, Style::default().fg(C_MUTED)));
+    head.push(Span::styled(hint, Style::default().fg(theme.muted)));
     f.render_widget(Paragraph::new(Line::from(head)), chunks[0]);
 
     // ---- host cards, side by side, always visible. Past MAX_COLS hosts a
@@ -165,7 +169,7 @@ pub fn draw(
         f.render_widget(
             Paragraph::new(Span::styled(
                 format!(" no hosts — press [a] to add one (max {MAX_HOSTS})"),
-                Style::default().fg(C_MUTED),
+                Style::default().fg(theme.muted),
             )),
             cols[0],
         );
@@ -184,7 +188,7 @@ pub fn draw(
                 y1: pane.y + pane.height.saturating_sub(1),
             };
             let sc = scrolls.get(i).copied().unwrap_or(0);
-            maxscrolls[i] = draw_host_card(f, *pane, &hosts[i], i == sel, sc);
+            maxscrolls[i] = draw_host_card(f, *pane, &hosts[i], i == sel, sc, theme);
             i += 1;
         }
     }
@@ -195,13 +199,13 @@ pub fn draw(
         let line = Line::from(vec![
             Span::styled(
                 " add host(s): ",
-                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(buf.clone(), Style::default().fg(Color::White)),
-            Span::styled("█", Style::default().fg(C_ACCENT)),
+            Span::styled(buf.clone(), Style::default().fg(theme.input)),
+            Span::styled("█", Style::default().fg(theme.accent)),
             Span::styled(
                 "   Enter=commit · Esc=cancel   (user@host, alias, or ip; space/comma separated)",
-                Style::default().fg(C_MUTED),
+                Style::default().fg(theme.muted),
             ),
         ]);
         f.render_widget(Paragraph::new(line), chunks[2]);
@@ -209,7 +213,7 @@ pub fn draw(
         let mut spans = vec![
             Span::styled(
                 format!(" pending:{} ", pending),
-                Style::default().fg(C_MUTED),
+                Style::default().fg(theme.muted),
             ),
             Span::styled(
                 if demo_mode {
@@ -218,38 +222,42 @@ pub fn draw(
                     "auth: keys on this machine (ssh BatchMode, never prompts)"
                 },
                 Style::default().fg(if demo_mode {
-                    Color::Yellow
+                    theme.heat_mid
                 } else {
-                    C_MUTED
+                    theme.muted
                 }),
             ),
         ];
+        spans.push(Span::styled(
+            format!("  theme:{} [t/T]", theme.name),
+            Style::default().fg(theme.muted),
+        ));
         if paused {
             spans.push(Span::styled(
                 "  ⏸ PAUSED [p]",
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme.heat_mid)
                     .add_modifier(Modifier::BOLD),
             ));
         }
         if let Some(n) = note {
             spans.push(Span::styled(
                 format!("  ⚠ {n}"),
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.heat_hi).add_modifier(Modifier::BOLD),
             ));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), chunks[2]);
     }
 
     if help {
-        draw_help(f, area, web);
+        draw_help(f, area, web, theme);
     }
     (maxscrolls, geoms)
 }
 
 /// Render one host card with per-card vertical scrolling; returns the max
 /// valid scroll (line overflow) for this card at the current height.
-fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usize) -> usize {
+fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usize, theme: &Theme) -> usize {
     let inner_w = area.width.saturating_sub(2) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
 
@@ -278,7 +286,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                 .unwrap_or_else(|| "-".into());
             lines.push(Line::from(fit(
                 vec![
-                    Span::styled(format!("{} ", h.target), Style::default().fg(C_TEXT)),
+                    Span::styled(format!("{} ", h.target), Style::default().fg(theme.text)),
                     Span::styled(
                         format!(
                             "up {} · {} · load {:.1}/{:.1} ",
@@ -287,7 +295,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                             m.load1,
                             m.load5
                         ),
-                        Style::default().fg(C_MUTED),
+                        Style::default().fg(theme.muted),
                     ),
                 ],
                 inner_w,
@@ -298,7 +306,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
             let (sp, _) = sparkline(
                 &h.hist_cpu.iter().cloned().collect::<Vec<f64>>(),
                 inner_w.saturating_sub(bar_w + 12).max(4),
-                C_ACCENT,
+                theme.accent,
             );
             let mut l = gauge(
                 Some("cpu"),
@@ -306,8 +314,9 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                 100.0,
                 bar_w,
                 "%",
-                heat(m.cpu_pct),
+                theme.heat(m.cpu_pct),
                 None,
+                theme,
             );
             l.push(Span::raw(" "));
             l.extend(sp);
@@ -317,7 +326,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
             // physical core_id) stay glued, 2-col gap between cores. GHz tail
             // on the right; what no longer fits is marked "…".
             if !m.per_core.is_empty() {
-                let mut spans = vec![Span::styled("core ", Style::default().fg(C_MUTED))];
+                let mut spans = vec![Span::styled("core ", Style::default().fg(theme.muted))];
                 let tail = if m.per_core.iter().any(|c| c.mhz > 0) { 14 } else { 2 };
                 let budget = inner_w.saturating_sub(6 + tail);
                 let mut used = 0usize;
@@ -339,19 +348,19 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                         break;
                     }
                     if gap > 0 {
-                        spans.push(Span::styled(" ".repeat(gap), Style::default().fg(C_MUTED)));
+                        spans.push(Span::styled(" ".repeat(gap), Style::default().fg(theme.muted)));
                         used += gap;
                     }
                     let lvl = (c.pct / 100.0 * 7.0).round().clamp(0.0, 7.0) as usize;
                     spans.push(Span::styled(
                         CORE_LEVELS[lvl].to_string(),
-                        Style::default().fg(heat(c.pct)),
+                        Style::default().fg(theme.heat(c.pct)),
                     ));
                     used += 1;
                     prev_core = Some(c.core);
                 }
                 if dropped {
-                    spans.push(Span::styled("…", Style::default().fg(C_MUTED)));
+                    spans.push(Span::styled("…", Style::default().fg(theme.muted)));
                 }
                 let mhzs: Vec<f64> = m
                     .per_core
@@ -364,26 +373,26 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                     let hi = mhzs.iter().fold(0.0f64, |a, b| a.max(*b));
                     spans.push(Span::styled(
                         format!(" {:.1}–{:.1}GHz", lo / 1000.0, hi / 1000.0),
-                        Style::default().fg(C_MUTED),
+                        Style::default().fg(theme.muted),
                     ));
                 }
                 lines.push(Line::from(fit(spans, inner_w)));
             }
 
             // temps: one compact line
-            let mut tline = vec![Span::styled("temp ", Style::default().fg(C_MUTED))];
+            let mut tline = vec![Span::styled("temp ", Style::default().fg(theme.muted))];
             if let Some(t) = m.cpu_temp {
                 tline.push(Span::styled(
                     format!("{:.0}°C ", t),
-                    Style::default().fg(heat_temp(t)),
+                    Style::default().fg(theme.heat_temp(t)),
                 ));
             } else {
-                tline.push(Span::styled("cpu n/a ", Style::default().fg(C_MUTED)));
+                tline.push(Span::styled("cpu n/a ", Style::default().fg(theme.muted)));
             }
             if let Some(nv) = p.temp.nvme_c {
                 tline.push(Span::styled(
                     format!("nvme {:.0}° ", nv),
-                    Style::default().fg(heat_temp(nv)),
+                    Style::default().fg(theme.heat_temp(nv)),
                 ));
             }
             for s in p
@@ -395,7 +404,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
             {
                 tline.push(Span::styled(
                     format!("{}:{:.0}° ", s.label.replace("Core ", "c"), s.c),
-                    Style::default().fg(heat_temp(s.c)),
+                    Style::default().fg(theme.heat_temp(s.c)),
                 ));
             }
             lines.push(Line::from(fit(tline, inner_w)));
@@ -408,7 +417,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
             lines.push(Line::from(""));
             let mut hdr = vec![Span::styled(
                 "mem ",
-                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
             )];
             hdr.push(Span::styled(
                 format!(
@@ -416,16 +425,16 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                     used / total * 100.0,
                     fmt_bytes_kb(m.mem_total)
                 ),
-                Style::default().fg(C_TEXT),
+                Style::default().fg(theme.text),
             ));
             lines.push(Line::from(fit(hdr, inner_w)));
             lines.push(Line::from(fit(
                 stacked_bar(
                     inner_w,
                     &[
-                        (used, Color::Red, "used"),
-                        (cache, Color::Rgb(220, 180, 60), "cache"),
-                        (free, Color::Rgb(60, 60, 60), "free"),
+                        (used, theme.heat_hi, "used"),
+                        (cache, theme.mem_cache, "cache"),
+                        (free, theme.mem_free, "free"),
                     ],
                     total,
                 ),
@@ -433,13 +442,13 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
             )));
             lines.push(Line::from(fit(
                 vec![
-                    seg_label(Color::Red, "used", fmt_bytes_kb(m.mem_used)),
+                    seg_label(theme.heat_hi, "used", fmt_bytes_kb(m.mem_used)),
                     seg_label(
-                        Color::Rgb(220, 180, 60),
+                        theme.mem_cache,
                         "cache",
                         fmt_bytes_kb(cache as u64),
                     ),
-                    seg_label(Color::Rgb(120, 120, 120), "free", fmt_bytes_kb(free as u64)),
+                    seg_label(theme.mem_free_lbl, "free", fmt_bytes_kb(free as u64)),
                 ],
                 inner_w,
             )));
@@ -449,8 +458,8 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                 let mut l = stacked_bar(
                     inner_w.saturating_sub(30).clamp(6, 24),
                     &[
-                        (sw_used, Color::Blue, "swap"),
-                        (sw_total - sw_used, Color::Rgb(60, 60, 60), ""),
+                        (sw_used, theme.info, "swap"),
+                        (sw_total - sw_used, theme.mem_free, ""),
                     ],
                     sw_total,
                 );
@@ -461,17 +470,17 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                         fmt_bytes_kb(m.swap_total),
                         sw_used / sw_total * 100.0
                     ),
-                    Style::default().fg(C_MUTED),
+                    Style::default().fg(theme.muted),
                 ));
                 lines.push(Line::from(fit(l, inner_w)));
             }
             // live memory-used % trend
             {
-                let mut l = vec![Span::styled("trend ", Style::default().fg(C_MUTED))];
+                let mut l = vec![Span::styled("trend ", Style::default().fg(theme.muted))];
                 let (sp, _) = sparkline(
                     &h.hist_mem.iter().cloned().collect::<Vec<f64>>(),
                     inner_w.saturating_sub(6).max(4),
-                    heat(used / total * 100.0),
+                    theme.heat(used / total * 100.0),
                 );
                 l.extend(sp);
                 lines.push(Line::from(fit(l, inner_w)));
@@ -485,14 +494,14 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "disk",
-                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
             )));
             let plain: Vec<&crate::model::DiskStat> =
                 m.disks.iter().filter(|d| d.fs != "zfs").collect();
             if m.disks.is_empty() && m.zpools.is_empty() {
                 lines.push(Line::from(Span::styled(
                     " none",
-                    Style::default().fg(C_MUTED),
+                    Style::default().fg(theme.muted),
                 )));
             }
             for d in plain.iter().take(6) {
@@ -500,7 +509,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                 let dev: String = short_dev(&d.device).chars().take(10).collect();
                 let mut l = vec![Span::styled(
                     format!("{dev:<10} "),
-                    Style::default().fg(C_TEXT),
+                    Style::default().fg(theme.text),
                 )];
                 l.extend(gauge(
                     None,
@@ -508,13 +517,14 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                     100.0,
                     bar_w,
                     "%",
-                    heat(d.pct),
+                    theme.heat(d.pct),
                     Some(format!("{:.0}%", d.pct)),
+                    theme,
                 ));
                 let mp: String = d.mount.chars().take(14).collect();
                 l.push(Span::styled(
                     format!(" {mp}"),
-                    Style::default().fg(C_ACCENT),
+                    Style::default().fg(theme.accent),
                 ));
                 // size right-aligned to the panel edge: numbers line up, no huge gap
                 let size_s = format!("{}/{}", fmt_bytes(d.used), fmt_bytes(d.size));
@@ -523,7 +533,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                     .saturating_sub(pre + size_s.chars().count())
                     .clamp(1, 60);
                 l.push(Span::styled(" ".repeat(pad), Style::default()));
-                l.push(Span::styled(size_s, Style::default().fg(heat(d.pct))));
+                l.push(Span::styled(size_s, Style::default().fg(theme.heat(d.pct))));
                 lines.push(Line::from(fit(l, inner_w)));
                 lines.push(Line::from(fit(
                     vec![Span::styled(
@@ -533,7 +543,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                             fmt_bytesps(d.read_bps),
                             fmt_bytesps(d.write_bps)
                         ),
-                        Style::default().fg(C_MUTED),
+                        Style::default().fg(theme.muted),
                     )],
                     inner_w,
                 )));
@@ -546,7 +556,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                     let mut l = vec![Span::styled(
                         format!("{:<14}", label),
                         Style::default()
-                            .fg(C_TEXT)
+                            .fg(theme.text)
                             .add_modifier(Modifier::BOLD),
                     )];
                     l.extend(gauge(
@@ -555,8 +565,9 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                         100.0,
                         bar_w,
                         "%",
-                        heat(z.pct),
+                        theme.heat(z.pct),
                         Some(format!("{:.0}%", z.pct)),
+                        theme,
                     ));
                     let size_s = format!(
                         "{}/{} · {} free",
@@ -572,9 +583,9 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                     l.push(Span::styled(
                         size_s,
                         Style::default().fg(if z.state == "ONLINE" {
-                            heat(z.pct)
+                            theme.heat(z.pct)
                         } else {
-                            Color::Red
+                            theme.heat_hi
                         }),
                     ));
                     lines.push(Line::from(fit(l, inner_w)));
@@ -582,7 +593,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                         lines.push(Line::from(fit(
                             vec![Span::styled(
                                 format!("  ⚠ pool state: {}", z.state),
-                                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                                Style::default().fg(theme.heat_hi).add_modifier(Modifier::BOLD),
                             )],
                             inner_w,
                         )));
@@ -611,7 +622,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                         .clamp(4, 12);
                     let mut l = vec![Span::styled(
                         format!("{:<1$}", format!("[{tag}] {short}"), lbl_w),
-                        Style::default().fg(C_TEXT),
+                        Style::default().fg(theme.text),
                     )];
                     l.extend(gauge(
                         None,
@@ -619,12 +630,13 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                         100.0,
                         bar_w,
                         "%",
-                        heat(d.pct),
+                        theme.heat(d.pct),
                         Some(format!("{:.0}%", d.pct)),
+                        theme,
                     ));
                     l.push(Span::styled(
                         format!(" {size_s}"),
-                        Style::default().fg(heat(d.pct)),
+                        Style::default().fg(theme.heat(d.pct)),
                     ));
                     lines.push(Line::from(fit(l, inner_w)));
                 }
@@ -633,7 +645,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                     lines.push(Line::from(fit(
                         vec![Span::styled(
                             format!("  +{} datasets w/o own limit (pool-shared)", uncapped),
-                            Style::default().fg(C_MUTED),
+                            Style::default().fg(theme.muted),
                         )],
                         inner_w,
                     )));
@@ -642,7 +654,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                 lines.push(Line::from(fit(
                     vec![Span::styled(
                         "  zfs: pool stats n/a (zpool list needs root)",
-                        Style::default().fg(C_MUTED),
+                        Style::default().fg(theme.muted),
                     )],
                     inner_w,
                 )));
@@ -651,12 +663,12 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
             // ---- NET ----
             lines.push(Line::from(Span::styled(
                 "net ",
-                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
             )));
             if m.nets.is_empty() {
                 lines.push(Line::from(Span::styled(
                     " none",
-                    Style::default().fg(C_MUTED),
+                    Style::default().fg(theme.muted),
                 )));
             }
             for n in m.nets.iter().take(2) {
@@ -668,11 +680,11 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                 };
                 spans.push(Span::styled(
                     label,
-                    Style::default().fg(if n.state == "up" { C_TEXT } else { Color::Red }),
+                    Style::default().fg(if n.state == "up" { theme.text } else { theme.heat_hi }),
                 ));
                 spans.push(Span::styled(
                     format!("↓{} ↑{} ", fmt_bps(n.rx_bps), fmt_bps(n.tx_bps)),
-                    Style::default().fg(Color::Blue),
+                    Style::default().fg(theme.info),
                 ));
                 let used_cols = spans
                     .iter()
@@ -681,7 +693,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                 let (sp, _) = sparkline(
                     &h.hist_rx.iter().cloned().collect::<Vec<f64>>(),
                     inner_w.saturating_sub(used_cols).max(4),
-                    Color::Blue,
+                    theme.info,
                 );
                 spans.extend(sp);
                 lines.push(Line::from(fit(spans, inner_w)));
@@ -692,7 +704,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
             if !m.gpus.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "gpu ",
-                    Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
                 )));
                 for g in m.gpus.iter().take(4) {
                     let short_name: String = g
@@ -707,28 +719,28 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                     let mut hl = vec![
                         Span::styled(
                             format!("G{} ", g.idx),
-                            Style::default().fg(C_ACCENT),
+                            Style::default().fg(theme.accent),
                         ),
-                        Span::styled(short_name.clone(), Style::default().fg(C_TEXT)),
+                        Span::styled(short_name.clone(), Style::default().fg(theme.text)),
                     ];
                     if g.mem_total_mb == 0 {
                         // PCI-presence-only card: nothing to meter
                         hl.push(Span::styled(
                             " · PCI presence only, no metrics",
-                            Style::default().fg(C_MUTED),
+                            Style::default().fg(theme.muted),
                         ));
                         lines.push(Line::from(fit(hl, inner_w)));
                     } else {
                         if let Some(t) = g.temp_c {
                             hl.push(Span::styled(
                                 format!(" · {:.0}°C", t),
-                                Style::default().fg(heat_temp(t)),
+                                Style::default().fg(theme.heat_temp(t)),
                             ));
                         }
                         if let Some(f) = g.fan_pct {
                             hl.push(Span::styled(
                                 format!(" · fan {:.0}%", f),
-                                Style::default().fg(C_MUTED),
+                                Style::default().fg(theme.muted),
                             ));
                         }
                         lines.push(Line::from(fit(hl, inner_w)));
@@ -744,8 +756,8 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                         let vt = g.mem_total_mb.max(1) as f64;
                         let vu = g.mem_used_mb as f64;
                         let up = g.util.clamp(0.0, 100.0);
-                        let track = Color::Rgb(55, 55, 55);
-                        let dot_off = Color::Rgb(140, 140, 140);
+                        let track = theme.bar_track;
+                        let dot_off = theme.dot_track;
                         // power as % of the card's cap: the only scale that is
                         // comparable between cards of different TDPs
                         let pwr = match (g.power_w, g.power_cap_w) {
@@ -783,14 +795,15 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                             gpu_metric_row(
                                 "cmp",
                                 up,
-                                heat_bright(up),
+                                theme.heat_bright(up),
                                 &hist(&h.hist_gpu_util),
                                 bar_w,
                                 &val_cmp,
                                 val_w,
-                                heat_bright(up),
+                                theme.heat_bright(up),
                                 track,
                                 dot_off,
+                                theme,
                             ),
                             inner_w,
                         )));
@@ -798,14 +811,15 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                             gpu_metric_row(
                                 "mem",
                                 vu / vt * 100.0,
-                                Color::LightMagenta,
+                                theme.vram,
                                 &hist(&h.hist_gpu_vram),
                                 bar_w,
                                 &val_mem,
                                 val_w,
-                                C_TEXT,
+                                theme.text,
                                 track,
                                 dot_off,
+                                theme,
                             ),
                             inner_w,
                         )));
@@ -820,14 +834,15 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                                 gpu_metric_row(
                                     "pwr",
                                     p_pct,
-                                    heat_bright(p_pct),
+                                    theme.heat_bright(p_pct),
                                     &hist(&h.hist_gpu_pow),
                                     bar_w,
                                     &val_pwr,
                                     val_w,
-                                    C_TEXT,
+                                    theme.text,
                                     track,
                                     dot_off,
+                                    theme,
                                 ),
                                 inner_w,
                             )));
@@ -839,7 +854,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                     if g.procs.is_empty() {
                         lines.push(Line::from(Span::styled(
                             "  no compute procs",
-                            Style::default().fg(C_MUTED),
+                            Style::default().fg(theme.muted),
                         )));
                     } else {
                         let head_w = 19usize; // "{:>5}MB {:<10} "
@@ -847,7 +862,7 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                         let cap_show = 16usize;
                         for pr in g.procs.iter().take(cap_show) {
                             if let Some(ei) = &pr.engine {
-                                for l in engine_lines(ei, head_w, inner_w) {
+                                for l in engine_lines(ei, head_w, inner_w, theme) {
                                     lines.push(l);
                                 }
                             }
@@ -855,13 +870,13 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
                             let usr: String = pr.user.chars().take(10).collect();
                             let head = format!("{:>5}MB {:<10} ", pr.mem_mb, usr);
                             for (li, chunk) in ws.iter().enumerate() {
-                                emit_proc(&mut lines, &head, li == 0, chunk, inner_w, head_w);
+                                emit_proc(&mut lines, &head, li == 0, chunk, inner_w, head_w, theme);
                             }
                         }
                         if g.procs.len() > cap_show {
                             lines.push(Line::from(Span::styled(
                                 format!("  … {} more", g.procs.len() - cap_show),
-                                Style::default().fg(C_MUTED),
+                                Style::default().fg(theme.muted),
                             )));
                         }
                     }
@@ -871,11 +886,11 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
         (None, Some(p)) => {
             lines.push(Line::from(Span::styled(
                 format!("{} · {}", p.arch, p.kernel),
-                Style::default().fg(C_TEXT),
+                Style::default().fg(theme.text),
             )));
             lines.push(Line::from(Span::styled(
                 "streaming… first rates need two frames",
-                Style::default().fg(C_MUTED),
+                Style::default().fg(theme.muted),
             )));
         }
         (None, None) | (Some(_), None) => {
@@ -890,9 +905,9 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
             lines.push(Line::from(Span::styled(
                 format!(" {}", msg),
                 Style::default().fg(if h.state == HostState::Error {
-                    Color::Red
+                    theme.heat_hi
                 } else {
-                    Color::Yellow
+                    theme.heat_mid
                 }),
             )));
         }
@@ -915,11 +930,11 @@ fn draw_host_card(f: &mut Frame, area: Rect, h: &Host, active: bool, scroll: usi
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(if active { C_ACCENT } else { C_MUTED }))
+        .border_style(Style::default().fg(if active { theme.accent } else { theme.muted }))
         .title(Span::styled(
             title_str,
             Style::default()
-                .fg(if active { C_ACCENT } else { Color::White })
+                .fg(if active { theme.accent } else { theme.title })
                 .add_modifier(Modifier::BOLD),
         ));
     f.render_widget(block, area);
@@ -972,10 +987,11 @@ fn gpu_metric_row(
     val_col: Color,
     track: Color,
     dot_off: Color,
+    theme: &Theme,
 ) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(
         format!("{:<4}", label),
-        Style::default().fg(C_MUTED),
+        Style::default().fg(theme.muted),
     )];
     let trend = spark_cells_abs(hist, bar_w);
     let tc: Vec<char> = trend.chars().collect();
@@ -983,7 +999,7 @@ fn gpu_metric_row(
     for i in 0..bar_w {
         let ch = tc.get(i).copied().unwrap_or(' ');
         let style = if i < filled {
-            Style::default().fg(Color::Black).bg(fill_col)
+            Style::default().fg(theme.dot_fill).bg(fill_col)
         } else {
             Style::default().fg(dot_off).bg(track)
         };
@@ -1010,23 +1026,24 @@ fn emit_proc(
     text: &str,
     inner_w: usize,
     head_w: usize,
+    theme: &Theme,
 ) {
     let mut spans = if first {
         let mb_end = head.find("MB").map(|i| i + 2).unwrap_or(0);
         vec![
             Span::styled(
                 head[..mb_end].to_string(),
-                Style::default().fg(Color::Magenta),
+                Style::default().fg(theme.proc_mem),
             ),
-            Span::styled(head[mb_end..].to_string(), Style::default().fg(C_MUTED)),
+            Span::styled(head[mb_end..].to_string(), Style::default().fg(theme.muted)),
         ]
     } else {
         vec![Span::styled(
             " ".repeat(head_w),
-            Style::default().fg(C_MUTED),
+            Style::default().fg(theme.muted),
         )]
     };
-    spans.push(Span::styled(text.to_string(), Style::default().fg(C_TEXT)));
+    spans.push(Span::styled(text.to_string(), Style::default().fg(theme.text)));
     lines.push(Line::from(fit(spans, inner_w)));
 }
 
@@ -1040,10 +1057,11 @@ fn engine_lines(
     e: &crate::model::EngineInfo,
     head_w: usize,
     inner_w: usize,
+    theme: &Theme,
 ) -> Vec<Line<'static>> {
     // (separator, body, style) segments; the first segment's separator is unused
     let mut segs: Vec<(&'static str, String, Style)> = Vec::new();
-    let kind_col = if e.note.is_some() { Color::Yellow } else { C_ACCENT };
+    let kind_col = if e.note.is_some() { theme.heat_mid } else { theme.accent };
     let mut label = format!("{} :{}", e.kind, e.port);
     if e.hint {
         label.push_str(" (hint)");
@@ -1053,7 +1071,7 @@ fn engine_lines(
         segs.push((
             " ",
             crate::engine::short_model(m),
-            Style::default().fg(C_TEXT),
+            Style::default().fg(theme.text),
         ));
     }
     let mut tok: Vec<String> = Vec::new();
@@ -1070,7 +1088,7 @@ fn engine_lines(
         tok.push(format!("~pre {:.0}t/s", p));
         idled = true;
     }
-    let tok_col = if idled { C_MUTED } else { Color::LightGreen };
+    let tok_col = if idled { theme.muted } else { theme.bright_lo };
     for t in tok.iter() {
         segs.push((" · ", t.clone(), Style::default().fg(tok_col)));
     }
@@ -1078,28 +1096,28 @@ fn engine_lines(
         segs.push((
             " · ",
             format!("draft {:.0}%", a),
-            Style::default().fg(heat_bright(a)),
+            Style::default().fg(theme.heat_bright(a)),
         ));
     }
     if let Some(h) = e.hit_pct {
         segs.push((
             " · ",
             format!("hit {:.0}%", h),
-            Style::default().fg(heat_bright(h)),
+            Style::default().fg(theme.heat_bright(h)),
         ));
     }
     if let Some(k) = e.kv_pct {
         segs.push((
             " · ",
             format!("kv {:.0}%", k),
-            Style::default().fg(if k > 85.0 { Color::LightRed } else { C_TEXT }),
+            Style::default().fg(if k > 85.0 { theme.bright_hi } else { theme.text }),
         ));
     }
     if let Some(c) = e.ctx_tokens {
         segs.push((
             " · ",
             format!("ctx {}", fmt_tok(c)),
-            Style::default().fg(C_MUTED),
+            Style::default().fg(theme.muted),
         ));
     }
     let rq: Option<String> = match (e.running, e.queued) {
@@ -1109,16 +1127,16 @@ fn engine_lines(
         _ => None,
     };
     if let Some(s) = rq {
-        segs.push((" · ", s, Style::default().fg(Color::LightYellow)));
+        segs.push((" · ", s, Style::default().fg(theme.bright_mid)));
     }
     if let Some(n) = &e.note {
-        segs.push((" · ", n.clone(), Style::default().fg(Color::Yellow)));
+        segs.push((" · ", n.clone(), Style::default().fg(theme.heat_mid)));
     }
     if tok.is_empty() && e.note.is_none() && e.draft_accept_pct.is_none() {
         segs.push((
             " · ",
             "no live numbers".into(),
-            Style::default().fg(C_MUTED),
+            Style::default().fg(theme.muted),
         ));
     }
     // greedy wrap: a segment that no longer fits starts a continuation line
@@ -1128,7 +1146,7 @@ fn engine_lines(
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut cur: Vec<Span<'static>> = vec![Span::styled(
         " ".repeat(head_w) + "· ",
-        Style::default().fg(C_MUTED),
+        Style::default().fg(theme.muted),
     )];
     let mut cur_w = marker_w;
     for (i, (sep, body, style)) in segs.into_iter().enumerate() {
@@ -1206,56 +1224,85 @@ fn wrap_cmd(name: &str, w: usize) -> Vec<String> {
     out
 }
 
-fn draw_help(f: &mut Frame, area: Rect, web: bool) {
+fn draw_help(f: &mut Frame, area: Rect, web: bool, theme: &Theme) {
     let w = 74u16.min(area.width.saturating_sub(4));
-    let h = 22u16.min(area.height.saturating_sub(2));
+    let h = 30u16.min(area.height.saturating_sub(2));
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let rect = Rect::new(x, y, w, h);
     let text = vec![
         Line::from(Span::styled(
             "skimonitor — up to 6 hosts, all live on one screen",
-            Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
         )),
-        Line::from(""),
-        Line::from(" a        add host (user@host, ssh alias, IP; space/comma)"),
-        Line::from("          past 3 hosts, the highlighted card splits in two and"),
-        Line::from("          the new host takes the lower half"),
-        Line::from(" ←→/Tab   cycle focus (highlight)  1..6  select card"),
-        Line::from(" x/Del    drop focused card        r    restart all streams"),
-        Line::from(" +/-      stream interval 1..60s   p    pause / resume"),
-        Line::from(" ↑↓/PgUp/PgDn   scroll focused card (↕ lines in its title)"),
-        Line::from(" Home/End jump to top / bottom of the focused card"),
-        Line::from(" wheel    scroll the card under the mouse (if reported)"),
-        Line::from(if web {
-            " ? this help        Esc close help"
-        } else {
-            " ? this help        q / Ctrl-C quit"
-        }),
-        Line::from(""),
+        Line::from(Span::styled("", Style::default().fg(theme.text))),
+        Line::from(Span::styled(" a        add host (user@host, ssh alias, IP; space/comma)", Style::default().fg(theme.text))),
+        Line::from(Span::styled("          past 3 hosts, the highlighted card splits in two and", Style::default().fg(theme.text))),
+        Line::from(Span::styled("          the new host takes the lower half", Style::default().fg(theme.text))),
+        Line::from(Span::styled(" ←→/Tab   cycle focus (highlight)  1..6  select card", Style::default().fg(theme.text))),
+        Line::from(Span::styled(" x/Del    drop focused card        r    restart all streams", Style::default().fg(theme.text))),
+        Line::from(Span::styled(" +/-      stream interval 1..60s   p    pause / resume", Style::default().fg(theme.text))),
+        Line::from(Span::styled(" ↑↓/PgUp/PgDn   scroll focused card (↕ lines in its title)", Style::default().fg(theme.text))),
+        Line::from(Span::styled(" Home/End jump to top / bottom of the focused card", Style::default().fg(theme.text))),
+        Line::from(Span::styled(" wheel    scroll the card under the mouse (if reported)", Style::default().fg(theme.text))),
+        Line::from(Span::styled(" t/T      color scheme: next / previous (choice is saved)", Style::default().fg(theme.text))),
         Line::from(Span::styled(
-            " mem bar:  red = used, amber = cache/reclaimable, dark = free.",
-            Style::default().fg(C_TEXT),
+            if web {
+                " ? this help        Esc close help"
+            } else {
+                " ? this help        q / Ctrl-C quit"
+            },
+            Style::default().fg(theme.text),
+        )),
+        Line::from(Span::styled("", Style::default().fg(theme.text))),
+        Line::from(Span::styled(
+            " mem bar:  used / cache (reclaimable) / free — colors follow scheme.",
+            Style::default().fg(theme.text),
         )),
         Line::from(Span::styled(
-            " gpu bars:   cmp=compute · mem=vram (purple) · pwr=watts of cap.",
-            Style::default().fg(C_TEXT),
+            " gpu bars:   cmp=compute · mem=vram · pwr=watts of cap.",
+            Style::default().fg(theme.text),
         )),
         Line::from(Span::styled(
-            "             dots inside the bar = recent trend (dark=fill, grey=track).",
-            Style::default().fg(C_TEXT),
+            "             dots inside the bar = recent trend (fill and track).",
+            Style::default().fg(theme.text),
         )),
         Line::from(Span::styled(
             " zfs:  pool row = real device use (df lies on ZFS); sub/vol rows",
-            Style::default().fg(C_TEXT),
+            Style::default().fg(theme.text),
         )),
         Line::from(Span::styled(
             "       show quota/refquota/volsize — the limits Proxmox enforces.",
-            Style::default().fg(C_TEXT),
+            Style::default().fg(theme.text),
+        )),
+        Line::from(Span::styled("", Style::default().fg(theme.text))),
+        Line::from(Span::styled(
+            " schemes (10):  t/T switches, saved across restarts",
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "   dark     midnight · slate · forest",
+            Style::default().fg(theme.text),
+        )),
+        Line::from(Span::styled(
+            "   light    paper · sand · sky",
+            Style::default().fg(theme.text),
+        )),
+        Line::from(Span::styled(
+            "   pastel   cotton · dusk",
+            Style::default().fg(theme.text),
+        )),
+        Line::from(Span::styled(
+            "   contrast hc-dark · hc-light",
+            Style::default().fg(theme.text),
+        )),
+        Line::from(Span::styled(
+            format!("   current: {}", theme.name),
+            Style::default().fg(theme.text),
         )),
         Line::from(Span::styled(
             " Auth: system `ssh` BatchMode — keys/agent/config of this box.",
-            Style::default().fg(C_TEXT),
+            Style::default().fg(theme.text),
         )),
     ];
     f.render_widget(Clear, rect);
@@ -1263,8 +1310,12 @@ fn draw_help(f: &mut Frame, area: Rect, web: bool) {
         Paragraph::new(text).block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(C_ACCENT))
-                .title(" help "),
+                .style(Style::default().bg(theme.bg))
+                .border_style(Style::default().fg(theme.accent))
+                .title(Span::styled(
+                    " help ",
+                    Style::default().fg(if theme.bg == Color::Reset { Color::Reset } else { theme.title }),
+                )),
         ),
         rect,
     );
