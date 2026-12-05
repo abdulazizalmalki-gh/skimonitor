@@ -86,8 +86,12 @@ body {
   background-position: 0 0;
 }
 
-/* full block */
-.ge.g8 { background-color: currentColor; }
+/* full block — MUST be background-image, not background-color: app.js puts
+   the cell's background in an inline background-color, which outranks any
+   stylesheet background-color. On pinned schemes (every cell carries the
+   screen bg) an inline-bg override paints the block in the background color
+   and the bar vanishes; a currentColor gradient sits ABOVE the inline bg. */
+.ge.g8 { background-image: linear-gradient(currentColor, currentColor); }
 
 /* eighths, bottom-aligned */
 .ge.g1 { background-image: linear-gradient(to top, currentColor 12.5%, transparent 12.5%); }

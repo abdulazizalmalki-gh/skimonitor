@@ -583,4 +583,50 @@ mod tests {
         assert!(APP_JS.contains("EventSource"));
         assert!(!FONT_REGULAR.is_empty() && !FONT_BOLD.is_empty());
     }
+
+    #[test]
+    fn geometry_glyphs_paint_above_the_inline_cell_bg() {
+        // app.js writes the cell background as an INLINE background-color.
+        // Inline styles outrank stylesheet rules: a glyph filled with
+        // background-color vanishes on every pinned scheme (each cell carries
+        // the screen bg, which then overrides the fill). The fill must ride
+        // on background-image, which inline background-color cannot touch.
+        // Strip comments first so prose can't fake a rule.
+        let mut code = String::new();
+        let mut rest = STYLE_CSS;
+        while let Some(start) = rest.find("/*") {
+            code.push_str(&rest[..start]);
+            match rest[start..].find("*/") {
+                Some(end) => rest = &rest[start + end + 2..],
+                None => {
+                    rest = "";
+                    break;
+                }
+            }
+        }
+        code.push_str(rest);
+        let mut sels: Vec<String> = (1..=8).map(|n| format!(".ge.g{n}")).collect();
+        sels.extend((1..=7).map(|n| format!(".ge.l{n}")));
+        sels.push(".ge.sh".into());
+        for sel in sels {
+            let i = code
+                .find(&sel)
+                .unwrap_or_else(|| panic!("missing geometry rule {sel}"));
+            let decls = code[i..]
+                .split('}')
+                .next()
+                .unwrap()
+                .split('{')
+                .nth(1)
+                .unwrap_or_else(|| panic!("rule {sel} has no body"));
+            assert!(
+                decls.contains("background-image"),
+                "{sel}: fill must be background-image, got: {decls}"
+            );
+            assert!(
+                !decls.contains("background-color"),
+                "{sel}: inline cell bg overrides background-color: {decls}"
+            );
+        }
+    }
 }
