@@ -119,6 +119,12 @@ identically — including `t`/`T` scheme switching: the page background follows 
 font are embedded in the binary, and a tab shows a full frame as soon as it
 connects.
 
+The server answers only to IP-literal and `localhost` Host headers plus any name given with `--allow-host` (repeatable); a request carrying an unknown `Host` (for example a DNS-rebound name) gets `400`. When you reach it by hostname, list that name:
+
+```
+skimonitor --web --allow-host mon.lan web-01 db-01   # http://mon.lan:8383/
+```
+
 Consequences worth knowing before exposing it: the HTTP port has **no login of its own** — anyone who can reach it sees what you would see, including process command lines, and can add, drop or restart hosts. Bind it to `127.0.0.1` behind a proxy, or keep it on a network you trust; see [Security](#security). `q`/`Ctrl-C` cannot stop the server; Esc closes the help overlay.
 
 Endpoints, if you want to wire it into something else: `/` (page), `/events`
@@ -202,7 +208,9 @@ Hardening that is already in place, so you don't have to add it:
 - every `ssh` invocation terminates option parsing with `--`, and a target that looks like an
   option is refused when adding a host — from the CLI, the add prompt, or the HTTP endpoint;
 - write endpoints require a same-origin browser request: a POST carrying a foreign `Origin`
-  gets `403`, so another site (or a DNS-rebound name) cannot drive your dashboard;
+  gets `403`, and every request must carry a `Host` this server is configured to serve (an IP
+  literal, `localhost`, the bind hostname, or a name passed with `--allow-host`), so another
+  site — including a DNS-rebound name — cannot read the dashboard or drive it;
 - the page ships with a strict Content-Security-Policy (`default-src 'none'`, no inline script,
   nothing off-host), `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`;
 - no metrics or state are written to disk (the only local writes are your chosen color scheme

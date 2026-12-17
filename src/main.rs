@@ -28,6 +28,7 @@ struct Args {
     web: bool,
     port: u16,
     bind: String,
+    allow_hosts: Vec<String>,
     theme: Option<String>,
 }
 
@@ -43,6 +44,7 @@ fn parse_args() -> Args {
     let mut web = false;
     let mut port = 8383u16;
     let mut bind = "0.0.0.0".to_string();
+    let mut allow_hosts: Vec<String> = Vec::new();
     let mut theme: Option<String> = None;
     let mut targets: Vec<String> = Vec::new();
     let mut i = 0;
@@ -79,6 +81,13 @@ fn parse_args() -> Args {
                 }
                 None => die("--bind needs an address (e.g. 0.0.0.0 or 127.0.0.1)"),
             },
+            "--allow-host" => match argv.get(i + 1) {
+                Some(v) => {
+                    allow_hosts.push(v.clone());
+                    i += 1;
+                }
+                None => die("--allow-host needs a hostname (e.g. mon.lan; repeatable)"),
+            },
             "--theme" => match argv.get(i + 1) {
                 Some(v) => {
                     if theme::by_name(v).is_none() {
@@ -105,6 +114,7 @@ fn parse_args() -> Args {
                      \x20 --web       serve the dashboard to a browser instead of drawing a TUI\n\
                      \x20 -p PORT     port for --web (default 8383)\n\
                      \x20 --bind ADDR address for --web (default 0.0.0.0; try 127.0.0.1 behind a proxy)\n\
+                     \x20 --allow-host NAME  hostname the --web server answers to (repeatable; IPs and localhost always work)\n\
                      \x20 --theme NAME color scheme; saved choice wins over the default\n\
                      \x20             dark: midnight slate forest · light: paper sand sky\n\
                      \x20             pastel: cotton dusk · contrast: hc-dark hc-light\n\n\
@@ -150,6 +160,7 @@ fn parse_args() -> Args {
         web,
         port,
         bind,
+        allow_hosts,
         theme,
     }
 }
@@ -178,7 +189,7 @@ fn main() -> io::Result<()> {
         if args.demo {
             demo::run(demo::DEMO_HOSTS, args.interval.max(1), app.tx.clone());
         }
-        return server::run(app, &args.bind, args.port);
+        return server::run(app, &args.bind, args.port, &args.allow_hosts);
     }
     tui::run(&args.targets, args.interval, args.demo, args.theme.as_deref())
 }

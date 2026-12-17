@@ -11,8 +11,8 @@ use crate::view;
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,24 +23,45 @@ pub const STYLE_CSS: &str = include_str!("../web/style.css");
 pub const FONT_REGULAR: &[u8] = include_bytes!("../web/JetBrainsMono-Regular.woff2");
 pub const FONT_BOLD: &[u8] = include_bytes!("../web/JetBrainsMono-Bold.woff2");
 
+/// Cap on the request body. Every endpoint takes a tiny JSON object or query;
+/// nothing legitimate comes close to this.
+const MAX_BODY: usize = 64 * 1024;
+/// Cap on the request head (request line + headers).
+const MAX_HEAD: usize = 64 * 1024;
+/// Whole-request deadline, not just a per-read timeout: a client that drips
+/// one byte every few seconds must not hold a thread and a partial body
+/// forever (slow-loris).
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// Simultaneous accepted connections. `/events` connections are long-lived, so
+/// thread-per-connection needs a ceiling or a few clients can exhaust threads.
+const MAX_CONNECTIONS: usize = 64;
+/// Per-client queue depth for rendered frames. A browser that cannot keep up
+/// is dropped instead of letting an unbounded channel grow behind it.
+const CLIENT_QUEUE: usize = 4;
+
 pub struct Shared {
     pub app: Mutex<App>,
     /// grid the browsers asked for (cells)
     size: Mutex<(u16, u16)>,
-    clients: Mutex<Vec<(u64, Sender<String>)>>,
+    clients: Mutex<Vec<(u64, SyncSender<String>)>>,
     /// something changed outside the stream (a key, a resize)
     dirty: AtomicBool,
     next_client: AtomicU64,
+    /// Host header allowlist — the DNS-rebinding guard
+    hosts: HostPolicy,
+    live_conns: AtomicUsize,
 }
 
 impl Shared {
-    fn new(app: App) -> Arc<Self> {
+    fn new(app: App, hosts: HostPolicy) -> Arc<Self> {
         Arc::new(Self {
             app: Mutex::new(app),
             size: Mutex::new((150, 46)),
             clients: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(true),
             next_client: AtomicU64::new(1),
+            hosts,
+            live_conns: AtomicUsize::new(0),
         })
     }
 
@@ -53,18 +74,94 @@ impl Shared {
     }
 
     /// push one frame to every attached browser; drop the ones that went away
+    /// or stopped reading (a full queue means it cannot keep up)
     fn broadcast(&self, frame: String) {
         let Ok(mut clients) = self.clients.lock() else {
             return;
         };
-        clients.retain(|(_, tx)| tx.send(frame.clone()).is_ok());
+        clients.retain(|(_, tx)| tx.try_send(frame.clone()).is_ok());
     }
+}
+
+/// Which Host header values this server answers to.
+///
+/// The `Origin` check alone cannot stop DNS rebinding: a page on
+/// `attacker.example` rebound to this port sends `Host: attacker.example` and
+/// `Origin: http://attacker.example` — they match each other. The request is
+/// only genuinely ours if the Host is a name/IP this server was configured to
+/// serve. IP literals and `localhost` are safe because a rebinding attack
+/// needs a DNS name; any other name must be passed with `--allow-host`.
+#[derive(Clone, Debug, Default)]
+pub struct HostPolicy {
+    allowed_names: Vec<String>,
+}
+
+impl HostPolicy {
+    pub fn new(bind: &str, extra: &[String]) -> Self {
+        let mut allowed_names: Vec<String> = Vec::new();
+        let bind_host = host_without_port(bind).unwrap_or("");
+        if !bind_host.is_empty()
+            && !bind_host.eq_ignore_ascii_case("localhost")
+            && bind_host.parse::<std::net::IpAddr>().is_err()
+        {
+            // a bind hostname (e.g. `--bind mon.lan`) is explicitly ours
+            allowed_names.push(bind_host.to_ascii_lowercase());
+        }
+        for n in extra {
+            let n = n.trim();
+            if !n.is_empty() {
+                allowed_names.push(n.to_ascii_lowercase());
+            }
+        }
+        Self { allowed_names }
+    }
+
+    /// `host_header` is the raw `Host` value, with or without a port.
+    pub fn allows(&self, host_header: &str) -> bool {
+        let Some(host) = host_without_port(host_header) else {
+            return false;
+        };
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        // Any IP literal is fine (attacker-controlled DNS names are the
+        // rebinding vector; a literal address is not). Browsers normalise
+        // exotic IPv4 forms to dotted-quad before sending Host.
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return true;
+        }
+        let h = host.to_ascii_lowercase();
+        self.allowed_names.iter().any(|n| n == &h)
+    }
+}
+
+/// Strip `:port` and `[ ]` from a Host header (or a `--bind` value); `None` if
+/// it is empty.
+fn host_without_port(value: &str) -> Option<&str> {
+    let v = value.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if let Some(rest) = v.strip_prefix('[') {
+        let end = rest.find(']').unwrap_or(rest.len());
+        let h = &rest[..end];
+        return if h.is_empty() { None } else { Some(h) };
+    }
+    // host:port — only when the part after the last ':' is a numeric port
+    if let Some((host, port)) = v.rsplit_once(':') {
+        if !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && !host.contains(':')
+        {
+            return if host.is_empty() { None } else { Some(host) };
+        }
+    }
+    Some(v)
 }
 
 fn set_size(shared: &Shared, cols: u16, rows: u16) {
     if let Ok(mut s) = shared.size.lock() {
-        let cols = cols.clamp(20, 500);
-        let rows = rows.clamp(8, 200);
+        let (cols, rows) = crate::view::clamp_grid(cols, rows);
         if *s != (cols, rows) {
             *s = (cols, rows);
             shared.mark_dirty();
@@ -88,10 +185,12 @@ impl Request {
             .map(|(_, v)| v.as_str())
     }
 
-    /// A browser POST must come from the page we served. Without this, any
-    /// site the operator visits (or a DNS-rebound name) could drive the
-    /// dashboard's write endpoints. Non-browser clients send no Origin and are
-    /// unaffected — they already need network access to the port.
+    /// A browser POST must come from the page we served: when an `Origin` is
+    /// present it must name the same host as the request's `Host`. (The Host
+    /// itself is checked against the server's `HostPolicy` first — matching
+    /// Origin and Host alone would pass under DNS rebinding.) Non-browser
+    /// clients send no Origin and are unaffected — they already need network
+    /// access to the port.
     fn write_allowed(&self) -> bool {
         match self.header("origin") {
             Some(origin) => match self.header("host") {
@@ -127,33 +226,39 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Request> {
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    stream
+        .set_read_timeout(Some(REQUEST_DEADLINE))
+        .map_err(|_| 400u16)?;
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     let head_end;
     loop {
+        if Instant::now() >= deadline {
+            return Err(400);
+        }
         match stream.read(&mut chunk) {
-            Ok(0) => return None,
+            Ok(0) => return Err(400),
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(p) = find_head_end(&buf) {
                     head_end = p;
                     break;
                 }
-                if buf.len() > 64 * 1024 {
-                    return None;
+                if buf.len() > MAX_HEAD {
+                    return Err(413);
                 }
             }
-            Err(_) => return None,
+            Err(_) => return Err(400),
         }
     }
     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
     let mut lines = head.split("\r\n");
-    let request_line = lines.next()?;
+    let request_line = lines.next().ok_or(400u16)?;
     let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let target = parts.next()?.to_string();
+    let method = parts.next().ok_or(400u16)?.to_string();
+    let target = parts.next().ok_or(400u16)?.to_string();
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target, String::new()),
@@ -169,17 +274,26 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
             headers.push((k, v));
         }
     }
+    if content_length > MAX_BODY {
+        return Err(413);
+    }
     let body_start = head_end + 4;
     let mut body = buf.get(body_start..).map(|b| b.to_vec()).unwrap_or_default();
     while body.len() < content_length {
+        if Instant::now() >= deadline {
+            return Err(400);
+        }
         match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(_) => break,
+            Ok(0) => return Err(400), // body shorter than Content-Length
+            Ok(n) => {
+                let need = content_length - body.len();
+                body.extend_from_slice(&chunk[..n.min(need)]);
+            }
+            Err(_) => return Err(400),
         }
     }
     body.truncate(content_length);
-    Some(Request {
+    Ok(Request {
         method,
         path,
         query,
@@ -196,6 +310,8 @@ fn reason(code: u16) -> &'static str {
         404 => "Not Found",
         403 => "Forbidden",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -258,9 +374,32 @@ fn key_from_json(v: &serde_json::Value) -> Option<KeyCode> {
 }
 
 fn handle_connection(mut stream: TcpStream, shared: Arc<Shared>) {
-    let Some(req) = read_request(&mut stream) else {
-        return;
+    let req = match read_request(&mut stream) {
+        Ok(r) => r,
+        Err(code) => {
+            let msg: &[u8] = if code == 413 {
+                b"request too large\n"
+            } else {
+                b"bad request\n"
+            };
+            return respond(&mut stream, code, "text/plain; charset=utf-8", msg);
+        }
     };
+    // The request must name a host this server is configured to serve.
+    // This is the DNS-rebinding guard: a rebound page sends its own domain as
+    // Host and Origin, so the same-origin check alone cannot see the mismatch.
+    let host_ok = req
+        .header("host")
+        .map(|h| shared.hosts.allows(h))
+        .unwrap_or(false);
+    if !host_ok {
+        return respond(
+            &mut stream,
+            400,
+            "text/plain; charset=utf-8",
+            b"unrecognized Host header (use an IP/localhost or --allow-host NAME)\n",
+        );
+    }
     if req.method == "POST" && !req.write_allowed() {
         return respond(&mut stream, 403, "text/plain; charset=utf-8", b"cross-origin write refused\n");
     }
@@ -411,7 +550,7 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<Shared>) {
 fn stream_events(mut stream: TcpStream, shared: Arc<Shared>) {
     stream.set_read_timeout(None).ok();
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::sync_channel::<String>(CLIENT_QUEUE);
     let id = shared.next_client.fetch_add(1, Ordering::SeqCst);
     {
         let Ok(mut clients) = shared.clients.lock() else {
@@ -440,19 +579,44 @@ fn stream_events(mut stream: TcpStream, shared: Arc<Shared>) {
     }
 }
 
+/// Decrements the live-connection count when a connection thread ends.
+struct ConnGuard(Arc<Shared>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.live_conns.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let shared = Arc::clone(&shared);
-        thread::spawn(move || {
-            let _ = stream.set_nodelay(true);
-            handle_connection(stream, shared);
-        });
+        let Ok(mut stream) = stream else { continue };
+        if shared.live_conns.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            shared.live_conns.fetch_sub(1, Ordering::SeqCst);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+            continue;
+        }
+        let shared_for_thread = Arc::clone(&shared);
+        if thread::Builder::new()
+            .spawn(move || {
+                let _guard = ConnGuard(shared_for_thread.clone());
+                let _ = stream.set_nodelay(true);
+                handle_connection(stream, shared_for_thread);
+            })
+            .is_err()
+        {
+            // spawn failed (thread limit): give the slot back
+            shared.live_conns.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
 /// Serve the dashboard on `bind:port` and keep it fed, until the process dies.
-pub fn run(app: App, bind: &str, port: u16) -> io::Result<()> {
+pub fn run(app: App, bind: &str, port: u16, allowed_hosts: &[String]) -> io::Result<()> {
     let addr = format!("{bind}:{port}");
     let listener = TcpListener::bind(&addr).map_err(|e| {
         io::Error::new(
@@ -461,7 +625,7 @@ pub fn run(app: App, bind: &str, port: u16) -> io::Result<()> {
         )
     })?;
     println!("skimonitor --web — http://{addr}/ — {}", app.describe_targets());
-    let shared = Shared::new(app);
+    let shared = Shared::new(app, HostPolicy::new(bind, allowed_hosts));
     let serving = Arc::clone(&shared);
     thread::spawn(move || accept_loop(listener, serving));
 
@@ -575,6 +739,76 @@ mod tests {
     fn query_parsing() {
         assert_eq!(parse_query("cols=120&rows=40", "rows"), Some("40".into()));
         assert_eq!(parse_query("cols=120", "rows"), None);
+    }
+
+    #[test]
+    fn host_policy_blocks_dns_rebinding_names() {
+        let p = HostPolicy::new("0.0.0.0", &[]);
+        assert!(p.allows("127.0.0.1:8383"));
+        assert!(p.allows("localhost:8383"));
+        assert!(p.allows("[::1]:8383"));
+        assert!(p.allows("192.168.1.20"));
+        assert!(!p.allows("attacker.example:8383"));
+        assert!(!p.allows("evil.example"));
+        assert!(!p.allows(""));
+        // bind hostnames and --allow-host names are accepted, case-insensitively
+        assert!(HostPolicy::new("mon.lan", &[]).allows("mon.lan:8383"));
+        let p = HostPolicy::new("0.0.0.0", &["mon.lan".to_string()]);
+        assert!(p.allows("MON.LAN:8383"));
+        assert!(!p.allows("other.lan"));
+        // no prefix/suffix sneaking
+        assert!(!p.allows("mon.lan.attacker.example"));
+        assert!(!p.allows("attacker.example/mon.lan"));
+    }
+
+    #[test]
+    fn oversized_body_is_refused_before_it_is_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client
+            .write_all(
+                b"POST /api/key HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999999\r\n\r\n",
+            )
+            .unwrap();
+        assert_eq!(read_request(&mut server).err(), Some(413));
+    }
+
+    #[test]
+    fn truncated_body_is_a_bad_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client
+            .write_all(b"POST /api/key HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\nabc")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(read_request(&mut server).err(), Some(400));
+    }
+
+    #[test]
+    fn rebinding_host_gets_400_and_does_not_touch_state() {
+        let app = App::new(&["a".to_string()], 1, true);
+        let shared = Shared::new(app, HostPolicy::new("127.0.0.1", &[]));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let s2 = Arc::clone(&shared);
+        let t = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection(stream, s2);
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(
+            b"POST /api/action HTTP/1.1\r\nHost: attacker.example:8383\r\nOrigin: http://attacker.example:8383\r\nContent-Length: 13\r\n\r\n{\"a\":\"pause\"}",
+        )
+        .unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        t.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400"), "got: {resp}");
+        assert!(!shared.app.lock().unwrap().paused);
     }
 
     #[test]

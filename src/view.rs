@@ -72,9 +72,17 @@ pub struct Renderer {
     rows: u16,
 }
 
+/// Every path into the cell buffer goes through this: a grid below the
+/// minimum is unreadable, and a grid above the maximum would allocate
+/// hundreds of megabytes per request (e.g. `/api/screen?cols=20000&rows=20000`
+/// asks for 400M cells). The same bounds are enforced by `/api/size`.
+pub fn clamp_grid(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(20, 500), rows.clamp(8, 200))
+}
+
 impl Renderer {
     pub fn new(cols: u16, rows: u16) -> Self {
-        let (cols, rows) = (cols.max(20), rows.max(8));
+        let (cols, rows) = clamp_grid(cols, rows);
         Self {
             term: Terminal::new(TestBackend::new(cols, rows)).expect("test backend"),
             cols,
@@ -83,7 +91,7 @@ impl Renderer {
     }
 
     fn ensure(&mut self, cols: u16, rows: u16) {
-        let (cols, rows) = (cols.max(20), rows.max(8));
+        let (cols, rows) = clamp_grid(cols, rows);
         if cols != self.cols || rows != self.rows {
             self.term = Terminal::new(TestBackend::new(cols, rows)).expect("test backend");
             self.cols = cols;
@@ -328,5 +336,16 @@ mod tests {
         let out = render_once(&app, 150, 46);
         assert_eq!(out.geoms.len(), 3);
         assert!(out.geoms.iter().all(|g| g.x1 > g.x0 && g.y1 > g.y0));
+    }
+
+    #[test]
+    fn oversized_grid_is_clamped() {
+        // /api/screen feeds its query values straight into this path; without
+        // an upper bound 20000x20000 would try to allocate 16 GB in one GET.
+        let app = demo_app();
+        let out = render_once(&app, u16::MAX, u16::MAX);
+        assert_eq!((out.cols, out.rows), (500, 200));
+        let out = render_once(&app, 1, 1);
+        assert_eq!((out.cols, out.rows), (20, 8));
     }
 }
