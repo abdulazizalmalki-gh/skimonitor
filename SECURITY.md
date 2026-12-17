@@ -51,8 +51,14 @@ Out of scope — by design, and documented in the README's Security section:
 
 - Every `ssh` invocation puts `--` ahead of the target, and option-shaped targets are refused
   when a host is added (CLI, add prompt, HTTP endpoint alike).
-- Write endpoints refuse browser requests whose `Origin` is not the served page (`403`), so a
-  third-party site cannot drive the dashboard.
+- Write endpoints refuse browser requests whose `Origin` is not the served page (`403`), and
+  every HTTP request must name a `Host` the server was configured to serve — an IP literal,
+  `localhost`, the bind hostname, or a name passed with `--allow-host` (`400` otherwise) — so a
+  third-party site or a DNS-rebound name cannot read the dashboard or drive it.
+- The HTTP server bounds its inputs: request bodies are capped at 64 KiB (`413`), the whole
+  request must complete within 10 s, `/api/screen` grids are clamped to 500×200 cells, at most
+  64 connections are served at once (`503` beyond that), and slow SSE clients are dropped
+  instead of queuing frames without bound.
 - The page is served with `default-src 'none'` CSP, `nosniff`, `no-referrer`, and no external
   resources of any kind — the JS, CSS and font are embedded in the binary.
 - No metrics are written to disk, and there is no telemetry or update check.

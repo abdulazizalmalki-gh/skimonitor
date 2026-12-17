@@ -570,7 +570,13 @@ pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             KeyCode::Backspace => {
                 buf.pop();
             }
-            KeyCode::Char(c) => buf.push(c),
+            KeyCode::Char(c) => {
+                // a host list is short; cap the buffer so a runaway client
+                // cannot grow it without bound through /api/key
+                if buf.chars().count() < 120 {
+                    buf.push(c);
+                }
+            }
             _ => {}
         }
         return;
@@ -786,6 +792,16 @@ mod tests {
         app.quit = false;
         handle_key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn add_prompt_buffer_is_capped() {
+        let mut app = app_with(&["a"]);
+        handle_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+        for _ in 0..500 {
+            handle_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        }
+        assert_eq!(app.input.as_deref().map(|s| s.chars().count()), Some(120));
     }
 
     #[test]
