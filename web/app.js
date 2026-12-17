@@ -7,6 +7,7 @@
   'use strict';
 
   var screenEl = document.getElementById('screen');
+  var pagerEl = document.getElementById('pager');
   var root = document.documentElement;
 
   var FS = 16;          // font px
@@ -123,6 +124,8 @@
       rows = frame.rows;
       buildRows();
     }
+    // the flip buttons only exist when hosts spill onto a second screen
+    pagerEl.hidden = !(frame.pages > 1);
     var pal = frame.pal, lines = frame.lines;
     for (var y = 0; y < rows; y++) {
       var runs = lines[y] || [];
@@ -238,6 +241,14 @@
     if (sizeTimer) clearTimeout(sizeTimer);
     sizeTimer = setTimeout(function () { fit(false); }, 180);
   });
+
+  /* ---- screen flip buttons: same keys as [ / ] ------------------------ */
+  function flip(ch) {
+    send('/api/key', { k: 'c', v: ch });
+    screenEl.focus();
+  }
+  document.getElementById('prev-page').addEventListener('click', function () { flip('['); });
+  document.getElementById('next-page').addEventListener('click', function () { flip(']'); });
 
   /* ---- frame stream --------------------------------------------------- */
   var STATIC = /(^|[?&])static=1(&|$)/.test(location.search);

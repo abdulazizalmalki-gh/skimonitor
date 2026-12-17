@@ -347,6 +347,7 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<Shared>) {
                 if let Some(i) = app.card_at(x, y) {
                     if app.sel != i {
                         app.sel = i;
+                        app.follow_sel();
                         changed = true;
                     }
                 }
@@ -492,6 +493,11 @@ pub fn run(app: App, bind: &str, port: u16) -> io::Result<()> {
             // the TUI loop does after each draw
             let mut clamped = scrolls;
             for (i, mx) in out.maxes.iter().enumerate() {
+                // off-screen cards (this screen has no geometry for them) keep
+                // their offset for when the user flips back
+                if out.geoms.get(i).map(|g| g.x1 < g.x0).unwrap_or(true) {
+                    continue;
+                }
                 if let Some(cur) = clamped.get_mut(i) {
                     *cur = (*cur).min(*mx);
                 }

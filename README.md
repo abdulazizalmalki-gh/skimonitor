@@ -1,6 +1,6 @@
 # skimonitor
 
-**One screen. Up to eight servers. Terminal or browser.**
+**Four servers per screen, up to eight. Terminal or browser.**
 
 skimonitor is a multi-host SSH monitoring TUI written in Rust. Point it at your machines and it streams a single dense dashboard — CPU, memory, disks (including ZFS truth), network, temperatures, and GPUs with per-process VRAM — side by side, refreshed every second. No agents, no daemon, no database: just SSH keys and one static binary. Prefer a browser tab to a terminal? `--web` serves the exact same screen over HTTP.
 
@@ -10,7 +10,7 @@ skimonitor is a multi-host SSH monitoring TUI written in Rust. Point it at your 
 
 ## Why
 
-Most fleet monitors want you to install a collector on every box, run a server, and open ports. skimonitor wants one thing: that you can already `ssh` to the host. It runs a small self-contained probe over a persistent SSH connection, streams one JSON frame per second back, and renders up to eight hosts on one screen at terminal size. It is the tool you start when `htop` on five tabs and `watch -n1 df` on three terminals stop being manageable — but a full observability stack is overkill. When you want that same screen on a wall display, a laptop you cannot install anything on, or a screen in another room, `--web` serves it to a browser instead.
+Most fleet monitors want you to install a collector on every box, run a server, and open ports. skimonitor wants one thing: that you can already `ssh` to the host. It runs a small self-contained probe over a persistent SSH connection, streams one JSON frame per second back, and renders up to eight hosts, four per screen at terminal size just flip to screen 2 with `]` (or the corner buttons in `--web`). It is the tool you start when `htop` on five tabs and `watch -n1 df` on three terminals stop being manageable — but a full observability stack is overkill. When you want that same screen on a wall display, a laptop you cannot install anything on, or a screen in another room, `--web` serves it to a browser instead.
 
 ## Features
 
@@ -20,7 +20,7 @@ Most fleet monitors want you to install a collector on every box, run a server, 
 - **Inference readout per GPU process** — under each compute process's command line, a compact line found by probing the ports that process owns (fd socket inodes; container ports translated via `docker ps`; argv `--port` hints otherwise): engine kind + endpoint, model, decode and prefill tok/s (live from the engine's own rolling gauge; `~` prefixed lifetime averages when idle), draft accept %, prefix-cache hit %, KV usage, context, running/queued. llama.cpp (prometheus and legacy JSON), vLLM (V1 `VLLM::Worker_TPn` GPU processes included — the container-published API port is probed; prefill/decode averages, prefix-cache hit and draft accept derive from its Prometheus counters), SGLang, TGI, Strata and Ollama-style health shapes are recognized; a server started without `--metrics` says so instead of showing zeros. Probing is read-only GETs to localhost on a ~6s cached cycle with a hard time budget — it never slows the 1s frames.
 - **ZFS truth, not `df` lies** — pool rows use real device usage (`zpool list -p`), and each dataset with its own limit (quota / refquota / volsize — what Proxmox actually enforces on subvols and VM disks) gets its own row against that limit.
 - **Per-core load with topology** — one block per logical CPU, hyperthread siblings glued together, physical cores spaced, frequency range on the right.
-- **Eight hosts on one screen** — the first four sit side by side; add a fifth and the highlighted card splits in two, the new host taking the lower half (four columns, two rows max). Every card stays visible and scrollable — nothing is squeezed out.
+- **Four hosts per screen, two screens** — the first four sit side by side; a fifth opens screen 2 (another four columns). Flip with `[` / `]` in the terminal, or the two corner buttons (← →) in the browser. Every card stays full-height and scrollable — nothing is squeezed out.
 - **Nothing silently truncated** — cards scroll (keys or mouse wheel); a GPU process with a 300-character command line is wrapped and shown in full. The title bar tells you exactly which lines you're looking at (`↕7-42/58`).
 - **Self-healing streams** — dead SSH connections are detected, respawned with capped exponential backoff, and a silence watchdog reconnects streams that stop answering. Auth failures as your user automatically retry as `root@host`.
 - **Ten color schemes** — dark, light, pastel and high-contrast families, switchable live with `t`/`T` in either front end (or `--theme NAME` at startup); the choice is remembered across restarts. The default `midnight` is the classic look, unchanged.
@@ -45,14 +45,14 @@ cargo build --release        # -> target/release/skimonitor
 
 ```
 skimonitor web-01 db-01 cache-02        # three hosts, 1 Hz
-skimonitor web-01 db-01 cache-02 db-02  # fourth splits the highlighted card
+skimonitor web-01 db-01 cache-02 db-02  # four per screen; a fifth opens screen 2
 skimonitor local                        # watch this machine
 skimonitor -i 2 user@203.0.113.9        # 2-second frames over WAN
 skimonitor --web web-01 db-01           # same screen, in a browser (:8383)
 skimonitor --theme paper web-01         # start in a light scheme
 ```
 
-Every argument is a target: an `~/.ssh/config` alias, a hostname, an IP, or `user@host`. `local` self-scans without SSH. Up to eight hosts: the first four side by side, then the highlighted card splits and the new host stacks under it. Press `x` to drop one, `a` to add another.
+Every argument is a target: an `~/.ssh/config` alias, a hostname, an IP, or `user@host`. `local` self-scans without SSH. Up to eight hosts, four per screen: the fifth opens screen 2, and `[` / `]` flip between screens (in `--web` the ← → buttons in the bottom-right corner do the same). Press `x` to drop one, `a` to add another.
 
 Want to see it before wiring it to anything?
 
@@ -71,7 +71,8 @@ Nothing is stored by skimonitor or sent anywhere except the hosts you target. On
 | key | action |
 |-----|--------|
 | `a` / `x` | add / remove host |
-| `1..8`, `←`/`→`, `Tab` | select host |
+| `1..8`, `←`/`→`, `Tab` | select host (crossing screen 1's edge flips to screen 2) |
+| `[` / `]` | flip screens (4 hosts per screen, wraps) |
 | `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` | scroll the focused card when it overflows (`↕` shown in its title) |
 | mouse wheel | scroll the card under the cursor |
 | `+` / `-` | stream interval, 1..60 s |
@@ -115,7 +116,7 @@ Server-Sent Events. The page is a monospace grid that paints them; braille
 sparklines and block glyphs are drawn as cell geometry because no common
 monospace font has them. Keys, clicks and the wheel post back to the same state
 machine the TUI uses, so scrolling, focus, add/drop and pause behave
-identically — including `t`/`T` scheme switching: the page background follows the active scheme. There is no build step and no CDN: the page, its CSS/JS and the
+identically — including `t`/`T` scheme switching: the page background follows the active scheme. Past four hosts two solid ← → buttons appear in the bottom-right corner to flip screens (the same keys as `[` / `]`; frames carry `page` and `pages`). There is no build step and no CDN: the page, its CSS/JS and the
 font are embedded in the binary, and a tab shows a full frame as soon as it
 connects.
 

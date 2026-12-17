@@ -4,7 +4,7 @@
 
 use crate::model::{derive, Host, HostState, Probe};
 use crate::ssh::{spawn_stream, Sample};
-use crate::ui::{layout_rows, CardGeom, MAX_COLS, MAX_HOSTS};
+use crate::ui::{page_count, CardGeom, MAX_COLS, MAX_HOSTS};
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
@@ -58,8 +58,8 @@ pub struct App {
     pub quit: bool,
     /// per-card vertical scroll offset (lines)
     pub scrolls: Vec<usize>,
-    /// stacked cards per column (sum == hosts.len()); a column holds 1 or 2
-    pub rows: Vec<usize>,
+    /// screen being shown: hosts are paged MAX_COLS at a time
+    pub page: usize,
     /// per-card max scroll from last draw (line overflow)
     pub card_max: Vec<usize>,
     /// per-card rect from last draw (wheel hit-test)
@@ -111,7 +111,7 @@ impl App {
             pidrx: HashMap::new(),
             quit: false,
             scrolls: Vec::new(),
-            rows: Vec::new(),
+            page: 0,
             card_max: Vec::new(),
             card_geoms: Vec::new(),
             seq: 0,
@@ -181,52 +181,48 @@ impl App {
             return;
         }
         self.note = None;
-        self.rows = layout_rows(self.hosts.len(), &self.rows);
-        // Where the new card lands: the first MAX_COLS hosts each open a new
-        // column; past MAX_COLS, the highlighted card's column splits in
-        // two and the new host takes the lower half (if that column is
-        // already split, the next single-card column splits instead).
-        let insert_at = if self.hosts.len() < MAX_COLS {
-            self.rows.push(1);
-            self.hosts.len()
-        } else {
-            let sel_col = self.col_of(self.sel);
-            let col = if self.rows.get(sel_col).copied() == Some(1) {
-                sel_col
-            } else {
-                self.rows
-                    .iter()
-                    .position(|r| *r == 1)
-                    .unwrap_or_else(|| self.rows.len().saturating_sub(1))
-            };
-            let end = self.rows[..=col]
-                .iter()
-                .sum::<usize>()
-                .min(self.hosts.len());
-            self.rows[col] += 1;
-            end
-        };
         self.scrolls.resize(self.hosts.len(), 0);
-        self.hosts.insert(insert_at, Host::new(&target));
-        self.scrolls.insert(insert_at, 0);
+        self.hosts.push(Host::new(&target));
+        self.scrolls.push(0);
         self.streams.insert(target.clone(), Stream::new());
         if !self.demo {
             self.spawn(target);
         }
-        self.sel = insert_at;
+        self.sel = self.hosts.len() - 1;
+        self.follow_sel(); // a host past MAX_COLS lands on the next screen
     }
 
-    /// index of the column that holds card `idx`
-    pub fn col_of(&self, idx: usize) -> usize {
-        let plan = layout_rows(self.hosts.len(), &self.rows);
-        let mut acc = 0usize;
-        for (c, r) in plan.iter().enumerate() {
-            acc += r;
-            if idx < acc {
-                return c;
-            }
+    /// screens needed for the current host list
+    pub fn pages(&self) -> usize {
+        page_count(self.hosts.len())
+    }
+
+    /// show screen `p` (clamped); focus moves onto the newly shown screen
+    pub fn set_page(&mut self, p: usize) {
+        self.page = p.min(self.pages() - 1);
+        if self.hosts.is_empty() {
+            return;
         }
-        plan.len().saturating_sub(1)
+        let start = self.page * MAX_COLS;
+        let end = (start + MAX_COLS).min(self.hosts.len());
+        if self.sel < start || self.sel >= end {
+            self.sel = start;
+        }
+    }
+
+    /// flip one screen left (-1) / right (+1), wrapping at the ends
+    pub fn flip_page(&mut self, delta: isize) {
+        let n = self.pages() as isize;
+        if n <= 1 {
+            return;
+        }
+        let p = (self.page as isize + delta).rem_euclid(n) as usize;
+        self.set_page(p);
+    }
+
+    /// keep the visible screen on the card that has focus
+    pub fn follow_sel(&mut self) {
+        self.page = (self.sel / MAX_COLS).min(self.pages() - 1);
     }
 
     /// (re)spawn the stream for a target
@@ -290,26 +286,18 @@ impl App {
         }
         self.pidrx.remove(&t);
         let idx = self.sel;
-        let col = self.col_of(idx);
-        self.rows = layout_rows(self.hosts.len(), &self.rows);
         self.hosts.remove(idx);
         self.scrolls.remove(idx);
-        // give the slot back: a split column loses a row, an unsplit column
-        // disappears and the columns to its right slide left
-        match self.rows.get_mut(col) {
-            Some(r) if *r > 1 => *r -= 1,
-            _ => {
-                if col < self.rows.len() {
-                    self.rows.remove(col);
-                }
-            }
-        }
-        self.rows = layout_rows(self.hosts.len(), &self.rows);
         self.scrolls.truncate(self.hosts.len());
         self.card_max.truncate(self.hosts.len());
+        self.card_geoms.truncate(self.hosts.len());
         if self.sel >= self.hosts.len() {
             self.sel = self.hosts.len().saturating_sub(1);
         }
+        if self.page >= self.pages() {
+            self.page = self.pages() - 1;
+        }
+        self.follow_sel();
     }
 
     /// scroll card `i` by `delta` lines (clamped; max from last draw)
@@ -599,12 +587,20 @@ pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         KeyCode::Tab | KeyCode::Right => {
             if !app.hosts.is_empty() {
                 app.sel = (app.sel + 1) % app.hosts.len();
+                app.follow_sel();
             }
         }
         KeyCode::BackTab | KeyCode::Left => {
             if !app.hosts.is_empty() {
                 app.sel = (app.sel + app.hosts.len() - 1) % app.hosts.len();
+                app.follow_sel();
             }
+        }
+        KeyCode::Char('[') => {
+            app.flip_page(-1);
+        }
+        KeyCode::Char(']') => {
+            app.flip_page(1);
         }
         KeyCode::Char('a') => {
             if app.hosts.len() >= MAX_HOSTS {
@@ -618,6 +614,7 @@ pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             let i = c as usize - '1' as usize;
             if i < app.hosts.len() {
                 app.sel = i;
+                app.follow_sel();
             }
         }
         KeyCode::Char('x') | KeyCode::Delete => {
@@ -652,7 +649,6 @@ pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::MAX_ROWS;
 
     /// demo mode: real App bookkeeping, no ssh spawned
     fn app_with(names: &[&str]) -> App {
@@ -665,46 +661,70 @@ mod tests {
     }
 
     #[test]
-    fn first_four_hosts_get_a_column_each() {
+    fn four_hosts_fit_one_screen() {
         let app = app_with(&["a", "b", "c", "d"]);
-        assert_eq!(app.rows, vec![1, 1, 1, 1]);
+        assert_eq!(app.pages(), 1);
+        assert_eq!(app.page, 0);
+        assert_eq!(app.sel, 0);
         assert_eq!(order(&app), ["a", "b", "c", "d"]);
     }
 
     #[test]
-    fn fifth_host_splits_the_highlighted_column_below_it() {
+    fn the_fifth_host_opens_screen_two() {
         let mut app = app_with(&["a", "b", "c", "d"]);
-        app.sel = 1; // highlight b's column
+        app.sel = 1; // highlight b: paging ignores focus, hosts stay in order
         app.add_target("e");
-        assert_eq!(app.rows, vec![1, 2, 1, 1]);
-        assert_eq!(order(&app), ["a", "b", "e", "c", "d"]);
-        assert_eq!(app.sel, 2); // focus lands on the new lower card
-        assert_eq!(app.col_of(1), 1);
-        assert_eq!(app.col_of(2), 1);
-        assert_eq!(app.col_of(3), 2);
-        assert_eq!(app.col_of(4), 3);
+        assert_eq!(order(&app), ["a", "b", "c", "d", "e"]);
+        assert_eq!(app.pages(), 2);
+        assert_eq!(app.sel, 4); // focus lands on the new card
+        assert_eq!(app.page, 1); // and on the screen it lives on
+        app.add_target("f");
+        assert_eq!(order(&app), ["a", "b", "c", "d", "e", "f"]);
+        assert_eq!(app.page, 1);
+        assert_eq!(app.sel, 5);
     }
 
     #[test]
-    fn adding_past_four_splits_the_next_single_column() {
-        let mut app = app_with(&["a", "b", "c", "d"]);
+    fn brackets_flip_screens_and_wrap() {
+        let mut app = app_with(&["a", "b", "c", "d", "e", "f"]);
         app.sel = 0;
-        app.add_target("e"); // a's column splits
-        assert_eq!(app.rows, vec![2, 1, 1, 1]);
-        app.sel = 3; // c: its column is still single
-        app.add_target("f");
-        assert_eq!(app.rows, vec![2, 1, 2, 1]);
-        assert_eq!(order(&app), ["a", "e", "b", "c", "f", "d"]);
-        app.sel = 0; // a's column is already split
-        app.add_target("g");
-        assert_eq!(app.rows, vec![2, 2, 2, 1]);
-        assert_eq!(order(&app), ["a", "e", "b", "g", "c", "f", "d"]);
+        app.follow_sel();
+        assert_eq!(app.page, 0);
+        handle_key(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert_eq!(app.page, 1);
+        assert_eq!(app.sel, 4); // focus moved onto the shown screen
+        handle_key(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert_eq!(app.page, 0);
+        assert_eq!(app.sel, 0);
+        handle_key(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(app.page, 1);
+    }
+
+    #[test]
+    fn focus_crossing_a_screen_boundary_flips_the_screen() {
+        let mut app = app_with(&["a", "b", "c", "d", "e"]);
+        app.sel = 3;
+        app.follow_sel();
+        assert_eq!(app.page, 0);
+        handle_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.sel, 4);
+        assert_eq!(app.page, 1);
+        handle_key(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
         assert_eq!(app.sel, 3);
-        app.sel = 6; // d: the last single column
-        app.add_target("h");
-        assert_eq!(app.rows, vec![2, 2, 2, 2]);
-        assert_eq!(order(&app), ["a", "e", "b", "g", "c", "f", "d", "h"]);
-        assert_eq!(app.sel, 7);
+        assert_eq!(app.page, 0);
+        // the number keys jump screens too
+        handle_key(&mut app, KeyCode::Char('5'), KeyModifiers::NONE);
+        assert_eq!(app.sel, 4);
+        assert_eq!(app.page, 1);
+    }
+
+    #[test]
+    fn one_screen_ignores_the_flip_keys() {
+        let mut app = app_with(&["a", "b", "c", "d"]);
+        handle_key(&mut app, KeyCode::Char(']'), KeyModifiers::NONE);
+        handle_key(&mut app, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(app.page, 0);
+        assert_eq!(app.sel, 0);
     }
 
     #[test]
@@ -729,37 +749,27 @@ mod tests {
     }
 
     #[test]
-    fn removing_gives_the_slot_back() {
-        let mut app = app_with(&["a", "b", "c", "d"]);
-        app.sel = 1;
-        app.add_target("e");
-        assert_eq!(app.rows, vec![1, 2, 1, 1]);
-        app.sel = 2; // e, lower half of b's column
-        app.remove_selected();
-        assert_eq!(order(&app), ["a", "b", "c", "d"]);
-        assert_eq!(app.rows, vec![1, 1, 1, 1]);
-        // dropping a whole column closes it and the rest slide left
-        let mut app = app_with(&["a", "b", "c", "d"]);
-        app.sel = 0;
-        app.add_target("e"); // a's column splits
-        app.sel = 0;
-        app.remove_selected(); // a
-        app.sel = 0;
-        app.remove_selected(); // e -> column 0 is gone
-        assert_eq!(order(&app), ["b", "c", "d"]);
-        assert_eq!(app.rows, vec![1, 1, 1]);
-    }
-
-    #[test]
-    fn every_host_has_a_slot_after_any_add_remove_sequence() {
-        let mut app = app_with(&["a", "b", "c", "d", "e", "f", "g", "h"]);
-        assert_eq!(app.rows.iter().sum::<usize>(), app.hosts.len());
+    fn removing_pulls_the_list_back_onto_one_screen() {
+        let mut app = app_with(&["a", "b", "c", "d", "e"]);
+        assert_eq!(app.page, 1);
         app.sel = 4;
         app.remove_selected();
-        assert_eq!(app.rows.iter().sum::<usize>(), app.hosts.len());
-        app.add_target("i");
-        assert_eq!(app.rows.iter().sum::<usize>(), app.hosts.len());
-        assert!(app.rows.iter().all(|r| (1..=MAX_ROWS).contains(r)));
+        assert_eq!(order(&app), ["a", "b", "c", "d"]);
+        assert_eq!(app.pages(), 1);
+        assert_eq!(app.page, 0);
+        assert_eq!(app.sel, 3);
+        // dropping a card on screen 1 shifts the rest up; screen stays valid
+        let mut app = app_with(&["a", "b", "c", "d", "e", "f"]);
+        app.sel = 0;
+        app.follow_sel();
+        app.remove_selected(); // a
+        assert_eq!(order(&app), ["b", "c", "d", "e", "f"]);
+        app.sel = 4; // f, now first card of screen 2
+        app.follow_sel();
+        assert_eq!(app.page, 1);
+        app.remove_selected();
+        assert_eq!(order(&app), ["b", "c", "d", "e"]);
+        assert_eq!(app.page, 0);
     }
 
     #[test]

@@ -70,6 +70,31 @@ body {
   padding-left: var(--cw);
 }
 
+/* screen flip: two solid buttons in the bottom-right corner, shown only when
+   there is a second screen of hosts (more than four) */
+#pager {
+  position: fixed;
+  right: 8px;
+  bottom: 4px;
+  display: flex;
+  gap: 4px;
+  z-index: 2;
+}
+#pager[hidden] { display: none; }
+#pager button {
+  width: 38px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--fg);
+  color: var(--bg);
+  font: 700 16px/1 var(--font);
+  cursor: pointer;
+}
+#pager button:hover { opacity: 0.85; }
+#pager button:active { transform: translateY(1px); }
+
 /* ---- glyphs drawn as geometry, not font glyphs -------------------------
    Block/eighths/shade characters inside bars must tile the cell exactly, and
    braille has no coverage in any common monospace font. Both are painted here

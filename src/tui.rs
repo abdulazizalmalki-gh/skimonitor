@@ -95,7 +95,7 @@ fn event_loop(
                 result = ui::draw(
                     f,
                     &app.hosts,
-                    &app.rows,
+                    app.page,
                     app.sel,
                     app.interval,
                     &app.input,
@@ -109,9 +109,14 @@ fn event_loop(
                 );
             })?;
             let (maxes, geoms) = result;
-            // keep offsets honest after resize/data shrink
+            // keep offsets honest after resize/data shrink; off-screen cards
+            // (no geometry on this page) keep their offset for when the user
+            // flips back
             app.scrolls = scrolls;
             for (i, mx) in maxes.iter().enumerate() {
+                if geoms.get(i).map(|g| g.x1 < g.x0).unwrap_or(true) {
+                    continue;
+                }
                 if let Some(cur) = app.scrolls.get_mut(i) {
                     *cur = (*cur).min(*mx);
                 }

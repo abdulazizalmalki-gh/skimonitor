@@ -101,7 +101,7 @@ impl Renderer {
                 result = crate::ui::draw(
                     f,
                     &app.hosts,
-                    &app.rows,
+                    app.page,
                     app.sel,
                     app.interval,
                     &app.input,
@@ -118,7 +118,15 @@ impl Renderer {
         let (maxes, geoms) = result;
         let buf = self.term.backend().buffer().clone();
         RenderOut {
-            json: serialize(&buf, app.seq, self.cols, self.rows, app.theme()),
+            json: serialize(
+                &buf,
+                app.seq,
+                self.cols,
+                self.rows,
+                app.theme(),
+                app.page.min(app.pages() - 1),
+                app.pages(),
+            ),
             maxes,
             geoms,
             cols: self.cols,
@@ -176,7 +184,15 @@ fn style_index(
     styles.len() - 1
 }
 
-fn serialize(buf: &Buffer, seq: u64, cols: u16, rows: u16, theme: &crate::theme::Theme) -> String {
+fn serialize(
+    buf: &Buffer,
+    seq: u64,
+    cols: u16,
+    rows: u16,
+    theme: &crate::theme::Theme,
+    page: usize,
+    pages: usize,
+) -> String {
     let mut styles: Vec<(String, String, bool)> = Vec::new();
     let mut index: HashMap<(String, String, bool), usize> = HashMap::new();
 
@@ -228,7 +244,7 @@ fn serialize(buf: &Buffer, seq: u64, cols: u16, rows: u16, theme: &crate::theme:
     let bg = rgb_css(theme.bg);
     let fg = if bg.is_some() { rgb_css(theme.text) } else { None };
     out.push_str(&format!(
-        "{{\"seq\":{seq},\"cols\":{cols},\"rows\":{rows},\"bg\":{},\"fg\":{},\"pal\":[",
+        "{{\"seq\":{seq},\"cols\":{cols},\"rows\":{rows},\"page\":{page},\"pages\":{pages},\"bg\":{},\"fg\":{},\"pal\":[",
         json_opt(&bg),
         json_opt(&fg)
     ));

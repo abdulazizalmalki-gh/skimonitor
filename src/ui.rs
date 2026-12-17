@@ -7,46 +7,16 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-pub const MAX_HOSTS: usize = 8;
-/// columns on screen; past MAX_COLS hosts, a column stacks up to MAX_ROWS cards
+/// one card per column, MAX_COLS per screen, MAX_PAGES screens
+pub const MAX_HOSTS: usize = MAX_COLS * MAX_PAGES;
 pub const MAX_COLS: usize = 4;
-pub const MAX_ROWS: usize = 2;
+pub const MAX_PAGES: usize = 2;
 
 const CORE_LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// Rows (stacked cards) per column for `n` hosts. Up to MAX_COLS hosts, each
-/// host owns a column; beyond that the app's split bookkeeping (`rows`) decides
-/// which column got split, and this repairs it into a shape that holds exactly
-/// `n` cards (each column 1..=MAX_ROWS, at most MAX_COLS columns).
-pub fn layout_rows(n: usize, rows: &[usize]) -> Vec<usize> {
-    if n == 0 {
-        return vec![1];
-    }
-    if n <= MAX_COLS {
-        return vec![1; n];
-    }
-    let mut out: Vec<usize> = (0..MAX_COLS)
-        .map(|i| rows.get(i).copied().unwrap_or(1).clamp(1, MAX_ROWS))
-        .collect();
-    let mut sum: usize = out.iter().sum();
-    while sum < n {
-        match out.iter_mut().find(|r| **r < MAX_ROWS) {
-            Some(r) => {
-                *r += 1;
-                sum += 1;
-            }
-            None => break,
-        }
-    }
-    let mut i = out.len();
-    while sum > n && i > 0 {
-        i -= 1;
-        while out[i] > 1 && sum > n {
-            out[i] -= 1;
-            sum -= 1;
-        }
-    }
-    out
+/// Screens needed for `n` hosts: one per MAX_COLS cards, at least one.
+pub fn page_count(n: usize) -> usize {
+    n.div_ceil(MAX_COLS).clamp(1, MAX_PAGES)
 }
 
 /// Geometry of one host card after layout: used for mouse-scroll hit testing.
@@ -59,12 +29,14 @@ pub struct CardGeom {
 }
 
 /// Draws the full screen. `scrolls[i]` = desired top line of card i;
+/// `page` = which screen of MAX_COLS hosts to draw;
 /// returns (per-card max scroll, per-card geometry) so the app can clamp
-/// stored offsets and hit-test wheel events.
+/// stored offsets and hit-test wheel events. Off-screen cards get an empty
+/// geometry (x1 < x0) and a zero max — callers must not clobber their offsets.
 pub fn draw(
     f: &mut Frame,
     hosts: &[Host],
-    rows: &[usize],
+    page: usize,
     sel: usize,
     interval_s: u64,
     input: &Option<String>,
@@ -91,6 +63,10 @@ pub fn draw(
     .split(area);
 
     // ---- header ----
+    let pages = page_count(hosts.len());
+    let page = page.min(pages - 1);
+    let p0 = page * MAX_COLS;
+    let p1 = (p0 + MAX_COLS).min(hosts.len());
     let mut head: Vec<Span> = vec![
         Span::styled(
             " skimonitor ",
@@ -101,11 +77,21 @@ pub fn draw(
             Style::default().fg(theme.muted),
         ),
         Span::styled(
-            format!("stream {}s · {} host(s) ", interval_s, hosts.len()),
+            format!(
+                "stream {}s · {} host(s){} ",
+                interval_s,
+                hosts.len(),
+                if pages > 1 {
+                    format!(" · screen {}/{}", page + 1, pages)
+                } else {
+                    String::new()
+                }
+            ),
             Style::default().fg(theme.text),
         ),
     ];
-    for (i, h) in hosts.iter().enumerate().take(MAX_HOSTS) {
+    for (j, h) in hosts[p0..p1].iter().enumerate() {
+        let i = p0 + j;
         let dot = match h.state {
             HostState::Ok => "●",
             HostState::Connecting => "◐",
@@ -134,18 +120,12 @@ pub fn draw(
                 Style::default().fg(dotc)
             },
         ));
-        // label budget shrinks as the grid fills so the header (chip + dots +
-        // key hint) still fits 150 cols at the full 8-host grid
+        // label budget shrinks past one screen so the header (chip + dots +
+        // key hint) still fits 150 cols at the full grid
         let lbl: String = h
             .label
             .chars()
-            .take(if hosts.len() > MAX_HOSTS - 2 {
-                6
-            } else if hosts.len() > MAX_COLS {
-                8
-            } else {
-                14
-            })
+            .take(if hosts.len() > MAX_COLS { 8 } else { 14 })
             .collect();
         head.push(Span::styled(format!("{lbl} "), st));
     }
@@ -159,20 +139,18 @@ pub fn draw(
     head.push(Span::styled(hint, Style::default().fg(theme.muted)));
     f.render_widget(Paragraph::new(Line::from(head)), chunks[0]);
 
-    // ---- host cards, side by side, always visible. Past MAX_COLS hosts a
-    // column holds two cards, the new one stacked under the highlighted card.
-    let plan = layout_rows(hosts.len(), rows);
-    let cols = Layout::horizontal(vec![Constraint::Fill(1); plan.len()]).split(chunks[1]);
+    // ---- host cards: one screen of MAX_COLS columns, MAX_COLS hosts each.
+    // Hosts past MAX_COLS live on the next screen (page), never squeezed in.
+    let show = &hosts[p0..p1];
+    let cols = Layout::horizontal(vec![Constraint::Fill(1); show.len().max(1)]).split(chunks[1]);
     let mut maxscrolls = vec![0usize; hosts.len()];
-    let mut geoms: Vec<CardGeom> = vec![
-        CardGeom {
-            x0: 0,
-            x1: 0,
-            y0: 0,
-            y1: 0,
-        };
-        hosts.len()
-    ];
+    let nongeom = CardGeom {
+        x0: 1,
+        x1: 0,
+        y0: 1,
+        y1: 0,
+    };
+    let mut geoms: Vec<CardGeom> = vec![nongeom; hosts.len()];
     if hosts.is_empty() {
         f.render_widget(
             Paragraph::new(Span::styled(
@@ -182,23 +160,19 @@ pub fn draw(
             cols[0],
         );
     }
-    let mut i = 0usize;
-    for (c, &r) in plan.iter().enumerate() {
-        let panes = Layout::vertical(vec![Constraint::Fill(1); r]).split(cols[c]);
-        for pane in panes.iter().take(r) {
-            if i >= hosts.len() {
-                break;
-            }
-            geoms[i] = CardGeom {
-                x0: pane.x,
-                x1: pane.x + pane.width.saturating_sub(1),
-                y0: pane.y,
-                y1: pane.y + pane.height.saturating_sub(1),
-            };
-            let sc = scrolls.get(i).copied().unwrap_or(0);
-            maxscrolls[i] = draw_host_card(f, *pane, &hosts[i], i == sel, sc, theme);
-            i += 1;
+    for (j, pane) in cols.iter().enumerate() {
+        if j >= show.len() {
+            break;
         }
+        let i = p0 + j;
+        geoms[i] = CardGeom {
+            x0: pane.x,
+            x1: pane.x + pane.width.saturating_sub(1),
+            y0: pane.y,
+            y1: pane.y + pane.height.saturating_sub(1),
+        };
+        let sc = scrolls.get(i).copied().unwrap_or(0);
+        maxscrolls[i] = draw_host_card(f, *pane, &hosts[i], i == sel, sc, theme);
     }
 
     // ---- status / input line ----
@@ -1240,14 +1214,14 @@ fn draw_help(f: &mut Frame, area: Rect, web: bool, theme: &Theme) {
     let rect = Rect::new(x, y, w, h);
     let text = vec![
         Line::from(Span::styled(
-            "skimonitor — up to 8 hosts, all live on one screen",
+            "skimonitor — up to 8 hosts, four per screen, two screens",
             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled("", Style::default().fg(theme.text))),
         Line::from(Span::styled(" a        add host (user@host, ssh alias, IP; space/comma)", Style::default().fg(theme.text))),
-        Line::from(Span::styled("          past 4 hosts, the highlighted card splits in two and", Style::default().fg(theme.text))),
-        Line::from(Span::styled("          the new host takes the lower half", Style::default().fg(theme.text))),
+        Line::from(Span::styled("          past 4 hosts the next host opens screen 2", Style::default().fg(theme.text))),
         Line::from(Span::styled(" ←→/Tab   cycle focus (highlight)  1..8  select card", Style::default().fg(theme.text))),
+        Line::from(Span::styled(" [ ]      flip screen left / right (another 4 hosts)", Style::default().fg(theme.text))),
         Line::from(Span::styled(" x/Del    drop focused card        r    restart all streams", Style::default().fg(theme.text))),
         Line::from(Span::styled(" +/-      stream interval 1..60s   p    pause / resume", Style::default().fg(theme.text))),
         Line::from(Span::styled(" ↑↓/PgUp/PgDn   scroll focused card (↕ lines in its title)", Style::default().fg(theme.text))),
@@ -1359,30 +1333,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_rows_gives_each_of_the_first_hosts_a_column() {
-        assert_eq!(layout_rows(0, &[]), vec![1]);
-        assert_eq!(layout_rows(1, &[]), vec![1]);
-        assert_eq!(layout_rows(4, &[1, 1, 1, 1]), vec![1, 1, 1, 1]);
+    fn page_count_gives_four_hosts_per_screen() {
+        assert_eq!(page_count(0), 1);
+        assert_eq!(page_count(1), 1);
+        assert_eq!(page_count(4), 1);
+        assert_eq!(page_count(5), 2);
+        assert_eq!(page_count(8), 2);
     }
 
     #[test]
-    fn layout_rows_stacks_past_four_hosts() {
-        assert_eq!(layout_rows(5, &[1, 1, 1, 1]), vec![2, 1, 1, 1]);
-        assert_eq!(layout_rows(6, &[2, 1, 1, 1]), vec![2, 2, 1, 1]);
-        assert_eq!(layout_rows(8, &[1, 1, 1, 1]), vec![2, 2, 2, 2]);
-    }
-
-    #[test]
-    fn layout_rows_repairs_inconsistent_bookkeeping() {
-        // stale rows that no longer add up must still place exactly n cards
-        assert_eq!(layout_rows(8, &[1]), vec![2, 2, 2, 2]);
-        assert_eq!(layout_rows(5, &[2, 2]), vec![2, 1, 1, 1]);
-        assert_eq!(layout_rows(6, &[0, 9, 1]), vec![2, 2, 1, 1]);
-    }
-
-    #[test]
-    fn max_hosts_fits_four_columns_of_two() {
-        assert_eq!(MAX_HOSTS, MAX_COLS * MAX_ROWS);
+    fn max_hosts_is_two_screens_of_four() {
+        assert_eq!(MAX_HOSTS, MAX_COLS * MAX_PAGES);
     }
 
     #[test]
@@ -1391,31 +1352,35 @@ mod tests {
         let hosts: Vec<Host> = (1..=MAX_HOSTS)
             .map(|i| Host::new(&format!("host-{i}.example")))
             .collect();
-        let rows = vec![MAX_ROWS; MAX_COLS];
-        let mut term = Terminal::new(TestBackend::new(150, 46)).expect("test backend");
-        term.draw(|f| {
-            draw(
-                f,
-                &hosts,
-                &rows,
-                0,
-                1,
-                &None,
-                false,
-                0,
-                false,
-                &None,
-                &[],
-                false,
-                &crate::theme::THEMES[0],
-            );
-        })
-        .expect("draw");
-        let buf = term.backend().buffer();
-        let row: String = (0..150).map(|x| buf[(x, 0)].symbol()).collect();
-        // the quit hint is the rightmost header span: if it survives, nothing
-        // clipped; the last host's label proves all 8 chips rendered
-        assert!(row.contains("[q]quit"), "header clipped: {row}");
-        assert!(row.contains("host-8"), "last host chip missing: {row}");
+        for page in 0..MAX_PAGES {
+            let mut term = Terminal::new(TestBackend::new(150, 46)).expect("test backend");
+            term.draw(|f| {
+                draw(
+                    f,
+                    &hosts,
+                    page,
+                    0,
+                    1,
+                    &None,
+                    false,
+                    0,
+                    false,
+                    &None,
+                    &[],
+                    false,
+                    &crate::theme::THEMES[0],
+                );
+            })
+            .expect("draw");
+            let buf = term.backend().buffer();
+            let row: String = (0..150).map(|x| buf[(x, 0)].symbol()).collect();
+            // the quit hint is the rightmost header span: if it survives, nothing
+            // clipped; the last host's label proves the screen's chips rendered
+            assert!(row.contains("[q]quit"), "header clipped: {row}");
+            let scr = format!("screen {}/2", page + 1);
+            assert!(row.contains(&scr), "screen label missing: {row}");
+            let last = format!("host-{}", page * MAX_COLS + MAX_COLS);
+            assert!(row.contains(&last), "last host chip missing on page {page}: {row}");
+        }
     }
 }
