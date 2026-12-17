@@ -7,9 +7,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-pub const MAX_HOSTS: usize = 6;
+pub const MAX_HOSTS: usize = 8;
 /// columns on screen; past MAX_COLS hosts, a column stacks up to MAX_ROWS cards
-pub const MAX_COLS: usize = 3;
+pub const MAX_COLS: usize = 4;
 pub const MAX_ROWS: usize = 2;
 
 const CORE_LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -134,10 +134,18 @@ pub fn draw(
                 Style::default().fg(dotc)
             },
         ));
+        // label budget shrinks as the grid fills so the header (chip + dots +
+        // key hint) still fits 150 cols at the full 8-host grid
         let lbl: String = h
             .label
             .chars()
-            .take(if hosts.len() > MAX_COLS { 8 } else { 14 })
+            .take(if hosts.len() > MAX_HOSTS - 2 {
+                6
+            } else if hosts.len() > MAX_COLS {
+                8
+            } else {
+                14
+            })
             .collect();
         head.push(Span::styled(format!("{lbl} "), st));
     }
@@ -1232,14 +1240,14 @@ fn draw_help(f: &mut Frame, area: Rect, web: bool, theme: &Theme) {
     let rect = Rect::new(x, y, w, h);
     let text = vec![
         Line::from(Span::styled(
-            "skimonitor — up to 6 hosts, all live on one screen",
+            "skimonitor — up to 8 hosts, all live on one screen",
             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled("", Style::default().fg(theme.text))),
         Line::from(Span::styled(" a        add host (user@host, ssh alias, IP; space/comma)", Style::default().fg(theme.text))),
-        Line::from(Span::styled("          past 3 hosts, the highlighted card splits in two and", Style::default().fg(theme.text))),
+        Line::from(Span::styled("          past 4 hosts, the highlighted card splits in two and", Style::default().fg(theme.text))),
         Line::from(Span::styled("          the new host takes the lower half", Style::default().fg(theme.text))),
-        Line::from(Span::styled(" ←→/Tab   cycle focus (highlight)  1..6  select card", Style::default().fg(theme.text))),
+        Line::from(Span::styled(" ←→/Tab   cycle focus (highlight)  1..8  select card", Style::default().fg(theme.text))),
         Line::from(Span::styled(" x/Del    drop focused card        r    restart all streams", Style::default().fg(theme.text))),
         Line::from(Span::styled(" +/-      stream interval 1..60s   p    pause / resume", Style::default().fg(theme.text))),
         Line::from(Span::styled(" ↑↓/PgUp/PgDn   scroll focused card (↕ lines in its title)", Style::default().fg(theme.text))),
@@ -1354,26 +1362,60 @@ mod tests {
     fn layout_rows_gives_each_of_the_first_hosts_a_column() {
         assert_eq!(layout_rows(0, &[]), vec![1]);
         assert_eq!(layout_rows(1, &[]), vec![1]);
-        assert_eq!(layout_rows(3, &[1, 1, 1]), vec![1, 1, 1]);
+        assert_eq!(layout_rows(4, &[1, 1, 1, 1]), vec![1, 1, 1, 1]);
     }
 
     #[test]
-    fn layout_rows_stacks_past_three_hosts() {
-        assert_eq!(layout_rows(4, &[1, 1, 1]), vec![2, 1, 1]);
-        assert_eq!(layout_rows(5, &[2, 1, 1]), vec![2, 2, 1]);
-        assert_eq!(layout_rows(6, &[1, 1, 1]), vec![2, 2, 2]);
+    fn layout_rows_stacks_past_four_hosts() {
+        assert_eq!(layout_rows(5, &[1, 1, 1, 1]), vec![2, 1, 1, 1]);
+        assert_eq!(layout_rows(6, &[2, 1, 1, 1]), vec![2, 2, 1, 1]);
+        assert_eq!(layout_rows(8, &[1, 1, 1, 1]), vec![2, 2, 2, 2]);
     }
 
     #[test]
     fn layout_rows_repairs_inconsistent_bookkeeping() {
         // stale rows that no longer add up must still place exactly n cards
-        assert_eq!(layout_rows(6, &[1]), vec![2, 2, 2]);
-        assert_eq!(layout_rows(4, &[2, 2]), vec![2, 1, 1]);
-        assert_eq!(layout_rows(5, &[0, 9, 1]), vec![2, 2, 1]);
+        assert_eq!(layout_rows(8, &[1]), vec![2, 2, 2, 2]);
+        assert_eq!(layout_rows(5, &[2, 2]), vec![2, 1, 1, 1]);
+        assert_eq!(layout_rows(6, &[0, 9, 1]), vec![2, 2, 1, 1]);
     }
 
     #[test]
-    fn max_hosts_fits_three_columns_of_two() {
+    fn max_hosts_fits_four_columns_of_two() {
         assert_eq!(MAX_HOSTS, MAX_COLS * MAX_ROWS);
+    }
+
+    #[test]
+    fn full_grid_header_fits_150_columns() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let hosts: Vec<Host> = (1..=MAX_HOSTS)
+            .map(|i| Host::new(&format!("host-{i}.example")))
+            .collect();
+        let rows = vec![MAX_ROWS; MAX_COLS];
+        let mut term = Terminal::new(TestBackend::new(150, 46)).expect("test backend");
+        term.draw(|f| {
+            draw(
+                f,
+                &hosts,
+                &rows,
+                0,
+                1,
+                &None,
+                false,
+                0,
+                false,
+                &None,
+                &[],
+                false,
+                &crate::theme::THEMES[0],
+            );
+        })
+        .expect("draw");
+        let buf = term.backend().buffer();
+        let row: String = (0..150).map(|x| buf[(x, 0)].symbol()).collect();
+        // the quit hint is the rightmost header span: if it survives, nothing
+        // clipped; the last host's label proves all 8 chips rendered
+        assert!(row.contains("[q]quit"), "header clipped: {row}");
+        assert!(row.contains("host-8"), "last host chip missing: {row}");
     }
 }

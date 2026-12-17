@@ -183,7 +183,7 @@ impl App {
         self.note = None;
         self.rows = layout_rows(self.hosts.len(), &self.rows);
         // Where the new card lands: the first MAX_COLS hosts each open a new
-        // column; from the 4th on, the highlighted card's column splits in
+        // column; past MAX_COLS, the highlighted card's column splits in
         // two and the new host takes the lower half (if that column is
         // already split, the next single-card column splits instead).
         let insert_at = if self.hosts.len() < MAX_COLS {
@@ -614,7 +614,7 @@ pub fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                 app.input = Some(String::new());
             }
         }
-        KeyCode::Char(c @ '1'..='6') => {
+        KeyCode::Char(c @ '1'..='8') => {
             let i = c as usize - '1' as usize;
             if i < app.hosts.len() {
                 app.sel = i;
@@ -665,40 +665,46 @@ mod tests {
     }
 
     #[test]
-    fn first_three_hosts_get_a_column_each() {
-        let app = app_with(&["a", "b", "c"]);
-        assert_eq!(app.rows, vec![1, 1, 1]);
-        assert_eq!(order(&app), ["a", "b", "c"]);
+    fn first_four_hosts_get_a_column_each() {
+        let app = app_with(&["a", "b", "c", "d"]);
+        assert_eq!(app.rows, vec![1, 1, 1, 1]);
+        assert_eq!(order(&app), ["a", "b", "c", "d"]);
     }
 
     #[test]
-    fn fourth_host_splits_the_highlighted_column_below_it() {
-        let mut app = app_with(&["a", "b", "c"]);
+    fn fifth_host_splits_the_highlighted_column_below_it() {
+        let mut app = app_with(&["a", "b", "c", "d"]);
         app.sel = 1; // highlight b's column
-        app.add_target("d");
-        assert_eq!(app.rows, vec![1, 2, 1]);
-        assert_eq!(order(&app), ["a", "b", "d", "c"]);
+        app.add_target("e");
+        assert_eq!(app.rows, vec![1, 2, 1, 1]);
+        assert_eq!(order(&app), ["a", "b", "e", "c", "d"]);
         assert_eq!(app.sel, 2); // focus lands on the new lower card
         assert_eq!(app.col_of(1), 1);
         assert_eq!(app.col_of(2), 1);
         assert_eq!(app.col_of(3), 2);
+        assert_eq!(app.col_of(4), 3);
     }
 
     #[test]
-    fn adding_past_three_splits_the_next_single_column() {
-        let mut app = app_with(&["a", "b", "c"]);
+    fn adding_past_four_splits_the_next_single_column() {
+        let mut app = app_with(&["a", "b", "c", "d"]);
         app.sel = 0;
-        app.add_target("d"); // a's column splits
-        assert_eq!(app.rows, vec![2, 1, 1]);
+        app.add_target("e"); // a's column splits
+        assert_eq!(app.rows, vec![2, 1, 1, 1]);
         app.sel = 3; // c: its column is still single
-        app.add_target("e");
-        assert_eq!(app.rows, vec![2, 1, 2]);
-        assert_eq!(order(&app), ["a", "d", "b", "c", "e"]);
-        app.sel = 0; // a's column is already split
         app.add_target("f");
-        assert_eq!(app.rows, vec![2, 2, 2]);
-        assert_eq!(order(&app), ["a", "d", "b", "f", "c", "e"]);
+        assert_eq!(app.rows, vec![2, 1, 2, 1]);
+        assert_eq!(order(&app), ["a", "e", "b", "c", "f", "d"]);
+        app.sel = 0; // a's column is already split
+        app.add_target("g");
+        assert_eq!(app.rows, vec![2, 2, 2, 1]);
+        assert_eq!(order(&app), ["a", "e", "b", "g", "c", "f", "d"]);
         assert_eq!(app.sel, 3);
+        app.sel = 6; // d: the last single column
+        app.add_target("h");
+        assert_eq!(app.rows, vec![2, 2, 2, 2]);
+        assert_eq!(order(&app), ["a", "e", "b", "g", "c", "f", "d", "h"]);
+        assert_eq!(app.sel, 7);
     }
 
     #[test]
@@ -715,43 +721,43 @@ mod tests {
     }
 
     #[test]
-    fn seventh_host_is_refused() {
-        let mut app = app_with(&["a", "b", "c", "d", "e", "f"]);
-        app.add_target("g");
-        assert_eq!(app.hosts.len(), 6);
+    fn ninth_host_is_refused() {
+        let mut app = app_with(&["a", "b", "c", "d", "e", "f", "g", "h"]);
+        app.add_target("i");
+        assert_eq!(app.hosts.len(), 8);
         assert!(app.note.is_some());
     }
 
     #[test]
     fn removing_gives_the_slot_back() {
-        let mut app = app_with(&["a", "b", "c"]);
+        let mut app = app_with(&["a", "b", "c", "d"]);
         app.sel = 1;
-        app.add_target("d");
-        assert_eq!(app.rows, vec![1, 2, 1]);
-        app.sel = 2; // d, lower half of b's column
+        app.add_target("e");
+        assert_eq!(app.rows, vec![1, 2, 1, 1]);
+        app.sel = 2; // e, lower half of b's column
         app.remove_selected();
-        assert_eq!(order(&app), ["a", "b", "c"]);
-        assert_eq!(app.rows, vec![1, 1, 1]);
+        assert_eq!(order(&app), ["a", "b", "c", "d"]);
+        assert_eq!(app.rows, vec![1, 1, 1, 1]);
         // dropping a whole column closes it and the rest slide left
-        let mut app = app_with(&["a", "b", "c"]);
+        let mut app = app_with(&["a", "b", "c", "d"]);
         app.sel = 0;
-        app.add_target("d");
+        app.add_target("e"); // a's column splits
         app.sel = 0;
         app.remove_selected(); // a
         app.sel = 0;
-        app.remove_selected(); // d -> column 0 is gone
-        assert_eq!(order(&app), ["b", "c"]);
-        assert_eq!(app.rows, vec![1, 1]);
+        app.remove_selected(); // e -> column 0 is gone
+        assert_eq!(order(&app), ["b", "c", "d"]);
+        assert_eq!(app.rows, vec![1, 1, 1]);
     }
 
     #[test]
     fn every_host_has_a_slot_after_any_add_remove_sequence() {
-        let mut app = app_with(&["a", "b", "c", "d", "e", "f"]);
+        let mut app = app_with(&["a", "b", "c", "d", "e", "f", "g", "h"]);
         assert_eq!(app.rows.iter().sum::<usize>(), app.hosts.len());
         app.sel = 4;
         app.remove_selected();
         assert_eq!(app.rows.iter().sum::<usize>(), app.hosts.len());
-        app.add_target("g");
+        app.add_target("i");
         assert_eq!(app.rows.iter().sum::<usize>(), app.hosts.len());
         assert!(app.rows.iter().all(|r| (1..=MAX_ROWS).contains(r)));
     }

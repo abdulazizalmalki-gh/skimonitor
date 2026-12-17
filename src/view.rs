@@ -305,7 +305,7 @@ mod tests {
         let mut app = demo_app();
         handle_key(&mut app, KeyCode::Char('?'), KeyModifiers::NONE);
         let out = render_once(&app, 150, 46);
-        assert!(out.json.contains("up to 6 hosts"));
+        assert!(out.json.contains("up to 8 hosts"));
     }
 
     #[test]

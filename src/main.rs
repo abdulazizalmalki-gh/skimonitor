@@ -118,7 +118,7 @@ fn parse_args() -> Args {
                      --web renders the exact same screen: the server paints the ratatui\n\
                      buffer and ships the cells, so the page and the terminal look identical.\n\
                      It has no login of its own — keep it on a network you trust.\n\n\
-                     Up to 6 hosts: the first three side by side, then the highlighted\n\
+                     Up to 8 hosts: the first four side by side, then the highlighted\n\
                      card splits in two and the new host takes the lower half."
                 );
                 std::process::exit(0);
