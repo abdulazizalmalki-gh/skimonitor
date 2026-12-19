@@ -12,8 +12,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,7 +26,7 @@ pub struct Shared {
     pub app: Mutex<App>,
     /// grid the browsers asked for (cells)
     size: Mutex<(u16, u16)>,
-    clients: Mutex<Vec<(u64, Sender<String>)>>,
+    clients: Mutex<Vec<(u64, Arc<Client>)>>,
     /// something changed outside the stream (a key, a resize)
     dirty: AtomicBool,
     next_client: AtomicU64,
@@ -52,12 +51,51 @@ impl Shared {
         self.clients.lock().map(|c| c.len()).unwrap_or(0)
     }
 
-    /// push one frame to every attached browser; drop the ones that went away
+    /// push one frame to every attached browser; a client that has not drained
+    /// its previous frame loses it instead of queueing a backlog
     fn broadcast(&self, frame: String) {
-        let Ok(mut clients) = self.clients.lock() else {
+        let Ok(clients) = self.clients.lock() else {
             return;
         };
-        clients.retain(|(_, tx)| tx.send(frame.clone()).is_ok());
+        for (_, client) in clients.iter() {
+            client.offer(&frame);
+        }
+    }
+}
+
+/// One attached browser. Frames are a 120ms stream of full snapshots, so only
+/// the newest one matters: a slow link (tailnet, cellular, a sleeping phone)
+/// must skip intermediate frames, never accumulate them. An unbounded queue
+/// here makes a lagging client display ever-older frames — the page looks
+/// frozen while the server thinks it is streaming.
+struct Client {
+    latest: Mutex<Option<String>>,
+    ready: Condvar,
+}
+
+impl Client {
+    fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// hand over a frame; an unread older frame is overwritten
+    fn offer(&self, frame: &str) {
+        if let Ok(mut slot) = self.latest.lock() {
+            *slot = Some(frame.to_string());
+            self.ready.notify_one();
+        }
+    }
+
+    /// block until a frame is available, then take it
+    fn take(&self) -> Option<String> {
+        let mut slot = self.latest.lock().ok()?;
+        while slot.is_none() {
+            slot = self.ready.wait(slot).ok()?;
+        }
+        slot.take()
     }
 }
 
@@ -409,24 +447,54 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<Shared>) {
     }
 }
 
+/// SSE frames are full snapshots, so bytes sitting in the kernel send buffer
+/// are already-stale frames the client must chew through before reaching the
+/// newest one. Keep that buffer to roughly a couple of frames; the userspace
+/// `Client` slot already guarantees the next frame handed over is the newest.
+#[cfg(target_os = "linux")]
+fn clamp_send_buffer(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    const SOL_SOCKET: i32 = 1;
+    const SO_SNDBUF: i32 = 7;
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const i32, optlen: u32) -> i32;
+    }
+    let v: i32 = 65536;
+    // best effort: the stream works with the default buffer, just lags more
+    unsafe {
+        setsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_SNDBUF,
+            &v,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clamp_send_buffer(_stream: &TcpStream) {}
+
 fn stream_events(mut stream: TcpStream, shared: Arc<Shared>) {
     stream.set_read_timeout(None).ok();
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
-    let (tx, rx) = mpsc::channel::<String>();
+    clamp_send_buffer(&stream);
+    let client = Arc::new(Client::new());
     let id = shared.next_client.fetch_add(1, Ordering::SeqCst);
     {
         let Ok(mut clients) = shared.clients.lock() else {
             return;
         };
-        clients.push((id, tx));
+        clients.push((id, Arc::clone(&client)));
     }
     shared.mark_dirty();
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\nretry: 1000\n\n";
-    if stream.write_all(head.as_bytes()).is_err() {
-        return;
+    let mut alive = stream.write_all(head.as_bytes()).is_ok();
+    if alive {
+        let _ = stream.flush();
     }
-    let _ = stream.flush();
-    while let Ok(frame) = rx.recv() {
+    while alive {
+        let Some(frame) = client.take() else { break };
         let mut payload = String::with_capacity(frame.len() + 16);
         payload.push_str("data: ");
         payload.push_str(&frame);
@@ -575,6 +643,19 @@ mod tests {
         assert!(req(Some("http://127.0.0.1:8383")).write_allowed());
         assert!(!req(Some("http://evil.example")).write_allowed());
         assert!(!req(Some("null")).write_allowed());
+    }
+
+    #[test]
+    fn slow_client_gets_the_newest_frame_not_a_backlog() {
+        let c = Client::new();
+        for i in 0..50 {
+            c.offer(&format!("frame-{i}"));
+        }
+        // one take drains everything queued: only the newest frame survives,
+        // so a stalled link resyncs instead of replaying minutes of history
+        assert_eq!(c.take().as_deref(), Some("frame-49"));
+        c.offer("next");
+        assert_eq!(c.take().as_deref(), Some("next"));
     }
 
     #[test]

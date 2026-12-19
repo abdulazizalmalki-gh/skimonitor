@@ -252,8 +252,10 @@
 
   /* ---- frame stream --------------------------------------------------- */
   var STATIC = /(^|[?&])static=1(&|$)/.test(location.search);
+  var STALE_MS = 15000;   // server sends ~8 frames/s; this long means dead
 
   var es = null;
+  var lastFrame = 0;
   function connect() {
     if (STATIC) {
       // one-shot snapshot: pages held open by SSE never finish a headless
@@ -265,13 +267,34 @@
       return;
     }
     es = new EventSource('/events');
-    es.addEventListener('open', function () { seq = -1; });
+    es.addEventListener('open', function () { seq = -1; lastFrame = Date.now(); });
     es.onmessage = function (ev) {
+      lastFrame = Date.now();
       try {
         render(JSON.parse(ev.data));
       } catch (err) { /* a torn frame is skipped; the next one is whole */ }
     };
   }
+
+  /* A tailnet/cellular path can die silently: the TCP connection is left
+     half-open, EventSource never fires 'error', and the page sits on the last
+     frame it got — it looks frozen. Drop the connection and reconnect (which
+     also resets seq) whenever the stream has been quiet for too long. */
+  function dropAndReconnect() {
+    if (es) {
+      try { es.close(); } catch (err) {}
+      es = null;
+    }
+    seq = -1;
+    lastFrame = Date.now();
+    connect();
+  }
+  setInterval(function () {
+    if (!STATIC && es && Date.now() - lastFrame > STALE_MS) dropAndReconnect();
+  }, 5000);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && es && Date.now() - lastFrame > STALE_MS) dropAndReconnect();
+  });
 
   function boot() {
     var ready = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();
